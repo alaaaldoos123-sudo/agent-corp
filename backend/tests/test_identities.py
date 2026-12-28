@@ -350,3 +350,57 @@ async def test_cli_doctor_endpoint_and_local_bin_fallback(
 
     resolved = resolve_host_binary("agy-test-bin", search_path="/usr/bin:/bin")
     assert resolved == str(fake_agy)
+
+
+@pytest.mark.asyncio
+async def test_antigravity_default_cmd_url_priority_and_friendly_proxy_error(
+    client: AsyncClient,
+) -> None:
+    """Verify agy single-token login cmd, URL priority filtering, and friendly proxy errors."""
+    from app.providers.auth_flows import _extract_auth_url, diagnose_friendly_error
+    from app.providers.presets import SERVICE_PRESETS
+
+    assert list(SERVICE_PRESETS["antigravity"].default_login_cmd) == ["agy", "-p", "OK"]
+
+    mixed = (
+        "Read docs at https://docs.github.com/copilot/how-tos/copilot-cli. "
+        "To authenticate, visit https://github.com/login/device). "
+        "and enter code AF10-0781"
+    )
+    picked = _extract_auth_url(mixed)
+    assert picked is not None
+    assert picked[0] == "https://github.com/login/device"
+
+    google_mixed = (
+        "Help: https://example.com/help. "
+        "Login: https://accounts.google.com/o/oauth2/auth?client_id=123."
+    )
+    g_picked = _extract_auth_url(google_mixed)
+    assert g_picked is not None
+    assert g_picked[0] == "https://accounts.google.com/o/oauth2/auth?client_id=123"
+
+    err_msg = diagnose_friendly_error(
+        'Post "https://oauth2.googleapis.com/token": proxyconnect tcp: '
+        "dial tcp 127.0.0.1:10808: connect: connection refused"
+    )
+    assert err_msg is not None
+    assert "Direct" in err_msg or "proxy" in err_msg.lower()
+
+    # Verify failing PTY login surfaces friendly_error cleanly over API.
+    id_resp = await client.post("/api/v1/identities", json={"label": "Proxy Err"})
+    identity_id = id_resp.json()["id"]
+    fake_fail = (
+        "import sys; "
+        "print('proxyconnect tcp: dial tcp 127.0.0.1:10808: connect: connection refused', "
+        "flush=True); sys.exit(1)"
+    )
+    start_resp = await client.post(
+        f"/api/v1/identities/{identity_id}/connect/antigravity",
+        json={"login_command": [sys.executable, "-u", "-c", fake_fail]},
+    )
+    assert start_resp.status_code == 200
+    session_id = start_resp.json()["session_id"]
+
+    done = await _poll_until(client, session_id, lambda s: s["status"] == "failed")
+    assert done["friendly_error"] is not None
+    assert "127.0.0.1:10808" in done["friendly_error"]

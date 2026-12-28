@@ -28,6 +28,7 @@ async def test_settings(tmp_path: Path) -> Settings:
         skills_dir=REPO_ROOT / "skills",
         master_key_file=tmp_path / ".agentcorp.key",
         profiles_dir=tmp_path / "profiles",
+        network_settings_file=tmp_path / "network_settings.json",
         default_cooldown_seconds=30,
         log_level="WARNING",
     )
