@@ -17,15 +17,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest_asyncio.fixture
-async def test_settings() -> Settings:
-    """Return isolated settings using an in-memory SQLite database."""
+async def test_settings(tmp_path: Path) -> Settings:
+    """Return isolated settings using an in-memory SQLite DB and per-test vault key."""
     return Settings(
         app_name="AgentCorp",
         app_env="testing",
-        app_version="0.1.0",
+        app_version="0.2.0",
         database_url="sqlite+aiosqlite:///:memory:",
         agents_dir=REPO_ROOT / "agents",
         skills_dir=REPO_ROOT / "skills",
+        master_key_file=tmp_path / ".agentcorp.key",
+        default_cooldown_seconds=30,
         log_level="WARNING",
     )
 

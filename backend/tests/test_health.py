@@ -39,6 +39,8 @@ async def test_health_endpoint_ok(client: AsyncClient) -> None:
     assert payload["app_name"] == "AgentCorp"
     assert payload["agents_count"] == 5
     assert payload["skills_count"] == 3
+    assert payload["accounts_count"] == 0
+    assert payload["pools_count"] == 1
     assert "timestamp" in payload
 
 
@@ -52,11 +54,10 @@ async def test_many_to_many_account_pools(db_session: AsyncSession) -> None:
         status=AccountStatus.ACTIVE,
         max_concurrency=2,
     )
-    default_pool = AccountPool(
-        name="default",
-        strategy=PoolStrategy.LEAST_BUSY,
-        description="Fallback pool for general tasks.",
+    default_pool = await db_session.scalar(
+        select(AccountPool).where(AccountPool.name == "default")
     )
+    assert default_pool is not None
     architects_pool = AccountPool(
         name="architects",
         strategy=PoolStrategy.PRIORITY,
@@ -64,7 +65,7 @@ async def test_many_to_many_account_pools(db_session: AsyncSession) -> None:
         description="High-reasoning pool for planning and DB architecture.",
     )
 
-    db_session.add_all([account, default_pool, architects_pool])
+    db_session.add_all([account, architects_pool])
     await db_session.flush()
 
     db_session.add_all(
