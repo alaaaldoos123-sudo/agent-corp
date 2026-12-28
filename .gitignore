@@ -30,3 +30,6 @@ build/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Parallel Git Worktrees (Phase 3)
+.worktrees/
