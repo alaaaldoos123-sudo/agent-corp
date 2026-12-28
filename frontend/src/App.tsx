@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
+import CompanyBlueprintTab from "./components/CompanyBlueprintTab";
 import ConnectionsTab from "./components/ConnectionsTab";
 import NetworkStatusMenu from "./components/NetworkStatusMenu";
 import TestVerifyTab from "./components/TestVerifyTab";
+import VirtualOfficeTab from "./components/VirtualOfficeTab";
 import {
   type AccountIdentityRead,
   type AccountPoolRead,
@@ -21,10 +23,10 @@ import {
   fetchSkills,
 } from "./lib/api";
 
-type ActiveTab = "connections" | "test" | "blueprint";
+type ActiveTab = "office" | "connections" | "test" | "blueprint";
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>("connections");
+  const [activeTab, setActiveTab] = useState<ActiveTab>("office");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatusResponse | null>(null);
   const [networkMenuOpen, setNetworkMenuOpen] = useState(false);
@@ -36,8 +38,6 @@ export default function App() {
   const [cliStatuses, setCliStatuses] = useState<CLIStatusRead[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
-  const [expandedSkill, setExpandedSkill] = useState<string | null>(null);
 
   const loadNetwork = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -95,6 +95,7 @@ export default function App() {
   const activeAccountsCount = accounts.filter((a) => a.status === "active").length;
 
   const tabs: Array<{ id: ActiveTab; label: string }> = [
+    { id: "office", label: "Virtual Office" },
     { id: "connections", label: `Connections (${activeAccountsCount})` },
     { id: "test", label: "Test & Verify" },
     { id: "blueprint", label: "Company Blueprint" },
@@ -207,7 +208,9 @@ export default function App() {
           </section>
         )}
 
-        {activeTab === "connections" ? (
+        {activeTab === "office" ? (
+          <VirtualOfficeTab agents={agents} />
+        ) : activeTab === "connections" ? (
           <ConnectionsTab
             accounts={accounts}
             pools={pools}
@@ -227,144 +230,14 @@ export default function App() {
             }}
           />
         ) : (
-          <div className="space-y-10">
-            <section aria-labelledby="agents-heading" className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 id="agents-heading" className="text-lg font-semibold text-white">
-                    Virtual Employees
-                  </h2>
-                  <p className="text-sm text-slate-400">
-                    Declarative roles loaded from{" "}
-                    <code className="text-slate-300">/agents/*.yaml</code> — each routes
-                    to its preferred pool automatically.
-                  </p>
-                </div>
-                <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-800">
-                  {agents.length} employees
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                {agents.map((agent) => {
-                  const isExpanded = expandedAgent === agent.slug;
-                  return (
-                    <article
-                      key={agent.slug}
-                      className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
-                    >
-                      <div className="space-y-3">
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <h3 className="text-base font-semibold text-white">
-                              {agent.name}
-                            </h3>
-                            <p className="text-sm text-indigo-300">{agent.role_title}</p>
-                            <p className="text-xs text-slate-400">{agent.department}</p>
-                          </div>
-                          <span className="shrink-0 rounded-full bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 ring-1 ring-inset ring-indigo-500/30">
-                            {agent.preferred_pool}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {agent.skills.map((skillSlug) => (
-                            <span
-                              key={skillSlug}
-                              className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300 ring-1 ring-inset ring-emerald-500/20"
-                            >
-                              {skillSlug}
-                            </span>
-                          ))}
-                        </div>
-                        {isExpanded && (
-                          <pre className="whitespace-pre-wrap rounded-xl bg-slate-950 p-3 font-sans text-xs leading-relaxed text-slate-300 ring-1 ring-inset ring-slate-800">
-                            {agent.system_prompt}
-                          </pre>
-                        )}
-                      </div>
-                      <div className="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-3">
-                        <code className="text-[11px] text-slate-500">
-                          {agent.source_file}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedAgent(isExpanded ? null : agent.slug)
-                          }
-                          className="text-xs font-medium text-indigo-300 hover:text-indigo-200"
-                        >
-                          {isExpanded ? "Hide Prompt" : "View Prompt"}
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            </section>
-
-            <section aria-labelledby="skills-heading" className="space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 id="skills-heading" className="text-lg font-semibold text-white">
-                    Engineering Skills
-                  </h2>
-                  <p className="text-sm text-slate-400">
-                    Reusable checklists loaded from{" "}
-                    <code className="text-slate-300">/skills/*.md</code>.
-                  </p>
-                </div>
-                <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-800">
-                  {skills.length} skills
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                {skills.map((skill) => {
-                  const isExpanded = expandedSkill === skill.slug;
-                  return (
-                    <article
-                      key={skill.slug}
-                      className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
-                    >
-                      <div className="space-y-3">
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <h3 className="text-base font-semibold text-white">
-                              {skill.name}
-                            </h3>
-                            <code className="text-xs text-slate-500">{skill.slug}</code>
-                          </div>
-                          <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
-                            v{skill.version}
-                          </span>
-                        </div>
-                        <p className="text-sm text-slate-400">{skill.description}</p>
-                        {isExpanded && (
-                          <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap rounded-xl bg-slate-950 p-3 font-mono text-[11px] text-slate-300 ring-1 ring-inset ring-slate-800">
-                            {skill.content}
-                          </pre>
-                        )}
-                      </div>
-                      <div className="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-3">
-                        <code className="text-[11px] text-slate-500">
-                          {skill.source_file}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedSkill(isExpanded ? null : skill.slug)
-                          }
-                          className="text-xs font-medium text-indigo-300 hover:text-indigo-200"
-                        >
-                          {isExpanded ? "Hide Checklist" : "View Checklist"}
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            </section>
-          </div>
+          <CompanyBlueprintTab
+            agents={agents}
+            skills={skills}
+            pools={pools}
+            onSaved={async () => {
+              await loadSnapshot();
+            }}
+          />
         )}
       </main>
     </div>
