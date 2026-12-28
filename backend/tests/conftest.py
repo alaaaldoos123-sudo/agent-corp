@@ -1,0 +1,54 @@
+"""Isolated in-memory async SQLite fixtures for backend tests."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from pathlib import Path
+
+import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings
+from app.main import create_app
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest_asyncio.fixture
+async def test_settings() -> Settings:
+    """Return isolated settings using an in-memory SQLite database."""
+    return Settings(
+        app_name="AgentCorp",
+        app_env="testing",
+        app_version="0.1.0",
+        database_url="sqlite+aiosqlite:///:memory:",
+        agents_dir=REPO_ROOT / "agents",
+        skills_dir=REPO_ROOT / "skills",
+        log_level="WARNING",
+    )
+
+
+@pytest_asyncio.fixture
+async def app_instance(test_settings: Settings) -> AsyncGenerator[FastAPI, None]:
+    """Yield a FastAPI app with initialized lifespan state and clean shutdown."""
+    app = create_app(settings=test_settings)
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+@pytest_asyncio.fixture
+async def client(app_instance: FastAPI) -> AsyncGenerator[AsyncClient, None]:
+    """Yield an async HTTPX client wired directly to the ASGI test app."""
+    transport = ASGITransport(app=app_instance)
+    async with AsyncClient(transport=transport, base_url="http://test") as async_client:
+        yield async_client
+
+
+@pytest_asyncio.fixture
+async def db_session(app_instance: FastAPI) -> AsyncGenerator[AsyncSession, None]:
+    """Yield a fresh AsyncSession connected to the isolated test database."""
+    session_factory = app_instance.state.session_factory
+    async with session_factory() as session:
+        yield session
