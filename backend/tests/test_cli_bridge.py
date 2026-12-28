@@ -88,6 +88,65 @@ async def test_cli_bridge_classifies_rate_limit_and_auth_errors() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cli_bridge_aborts_immediately_on_hanging_auth_required_stderr() -> None:
+    """CLIs like agy/copilot that print auth-required and hang must fail over immediately."""
+    agy_hang = CLIBridgeProvider(
+        provider="antigravity",
+        credentials={
+            "cli_command": [
+                sys.executable,
+                "-u",
+                "-c",
+                "import sys, time; "
+                "sys.stderr.write('Authentication required. Please visit the URL to log in:\\n'); "
+                "sys.stderr.flush(); "
+                "time.sleep(30)",
+            ],
+            "prompt_mode": "arg",
+            "timeout_seconds": 5.0,
+        },
+    )
+    with pytest.raises(ProviderAuthError):
+        await agy_hang.generate(_req())
+
+    copilot_hang = CLIBridgeProvider(
+        provider="copilot",
+        credentials={
+            "cli_command": [
+                sys.executable,
+                "-u",
+                "-c",
+                "import sys, time; "
+                "sys.stderr.write('Error: No authentication information found.\\n'); "
+                "sys.stderr.flush(); "
+                "time.sleep(30)",
+            ],
+            "prompt_mode": "arg",
+            "timeout_seconds": 5.0,
+        },
+    )
+    with pytest.raises(ProviderAuthError):
+        await copilot_hang.generate(_req())
+
+    codex_exit = CLIBridgeProvider(
+        provider="codex",
+        credentials={
+            "cli_command": [
+                sys.executable,
+                "-c",
+                "import sys; "
+                "sys.stderr.write(\"Error: Not logged in. Run `codex login`.\"); "
+                "sys.exit(1)",
+            ],
+            "prompt_mode": "arg",
+            "timeout_seconds": 5.0,
+        },
+    )
+    with pytest.raises(ProviderAuthError):
+        await codex_exit.generate(_req())
+
+
+@pytest.mark.asyncio
 async def test_cli_bridge_missing_binary_reports_auth_error() -> None:
     """Missing executables fail cleanly without invoking a shell."""
     provider = CLIBridgeProvider(

@@ -8,13 +8,13 @@ from httpx import AsyncClient
 
 @pytest.mark.asyncio
 async def test_default_pool_seeded_on_startup(client: AsyncClient) -> None:
-    """Startup lifespan should seed default, gemini-pool, codex-pool, and copilot-pool."""
+    """Startup lifespan should seed default, antigravity-pool, codex-pool, and copilot-pool."""
     pools_resp = await client.get("/api/v1/pools")
     assert pools_resp.status_code == 200
     pools = pools_resp.json()
     assert {pool["name"] for pool in pools} == {
         "default",
-        "gemini-pool",
+        "antigravity-pool",
         "codex-pool",
         "copilot-pool",
     }

@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import build_engine, init_db
 from app.providers.base import ProviderMessage, ProviderRequest
 from app.providers.cli_bridge import CLIBridgeProvider
-from app.providers.presets import build_isolated_env, strip_ansi
+from app.providers.presets import build_isolated_env, resolve_host_binary, strip_ansi
 
 
 def _req(prompt: str = "ping") -> ProviderRequest:
@@ -59,14 +59,14 @@ async def test_identity_crud_and_isolated_env_permissions(client: AsyncClient) -
     assert id_a["slug"] == "google-01"
     assert id_b["slug"] == "google-01-02"
     assert len(id_a["services"]) == 3
-    assert {s["service"] for s in id_a["services"]} == {"gemini", "codex", "copilot"}
+    assert {s["service"] for s in id_a["services"]} == {"antigravity", "codex", "copilot"}
 
     dir_a = Path(id_a["profile_dir"])
     dir_b = Path(id_b["profile_dir"])
     assert dir_a.is_dir()
     assert dir_b.is_dir()
     assert stat.S_IMODE(dir_a.stat().st_mode) == 0o700
-    for sub in ("home", "config", "data", "cache", "codex", "gh", "gemini"):
+    for sub in ("home", "config", "data", "cache", "codex", "copilot", "antigravity"):
         assert stat.S_IMODE((dir_a / sub).stat().st_mode) == 0o700
 
     fake_host_env = {
@@ -74,18 +74,30 @@ async def test_identity_crud_and_isolated_env_permissions(client: AsyncClient) -
         "LANG": "en_US.UTF-8",
         "OPENAI_API_KEY": "should-never-leak",
         "GEMINI_API_KEY": "should-never-leak",
+        "COPILOT_GITHUB_TOKEN": "should-never-leak",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
     }
     env_a = build_isolated_env(dir_a, base_env=fake_host_env)
     env_b = build_isolated_env(dir_b, base_env=fake_host_env)
 
-    for key in ("HOME", "XDG_CONFIG_HOME", "CODEX_HOME", "GH_CONFIG_DIR", "GEMINI_CLI_HOME"):
+    for key in (
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "CODEX_HOME",
+        "COPILOT_HOME",
+        "COPILOT_CACHE_HOME",
+    ):
         assert env_a[key] != env_b[key]
         assert str(dir_a) in env_a[key]
         assert str(dir_b) in env_b[key]
 
     assert env_a["BROWSER"] == "echo"
+    assert env_a["COPILOT_AUTO_UPDATE"] == "false"
+    assert env_a["COPILOT_TELEMETRY_DISABLED"] == "true"
     assert "OPENAI_API_KEY" not in env_a
     assert "GEMINI_API_KEY" not in env_a
+    assert "COPILOT_GITHUB_TOKEN" not in env_a
+    assert "DBUS_SESSION_BUS_ADDRESS" not in env_a
 
     # List & Delete identity cleanly.
     list_resp = await client.get("/api/v1/identities")
@@ -138,7 +150,6 @@ async def test_idempotent_sqlite_upgrade_adds_identity_id(tmp_path: Path) -> Non
                 )
             )
 
-        # Running init_db twice must be completely idempotent and preserve rows.
         await init_db(engine)
         await init_db(engine)
 
@@ -159,31 +170,36 @@ async def test_idempotent_sqlite_upgrade_adds_identity_id(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_interactive_login_flow_extracts_url_code_and_provisions_account(
+async def test_interactive_login_flow_extracts_long_oauth_url_and_provisions_antigravity(
     client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    """Fake PTY CLI prints URL + device code, receives /input, exits 0, and links Account."""
+    """Fake agy PTY prints a long Google OAuth URL + code, accepts /input, and links Account."""
     id_resp = await client.post(
         "/api/v1/identities",
         json={"label": "Google Flow", "email": "flow@gmail.com"},
     )
     identity_id = id_resp.json()["id"]
 
+    long_url = (
+        "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id="
+        "1071006060591-example.apps.googleusercontent.com&redirect_uri="
+        "https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=abcdef123456"
+    )
     fake_cli = (
         "import sys; "
-        "print('\\x1b[32mOpen: https://accounts.example.com/oauth?step=1\\x1b[0m', flush=True); "
+        f"print('\\x1b[32mAuthentication required: {long_url}\\x1b[0m', flush=True); "
         "print('Enter code: ABCD-1234', flush=True); "
         "code = sys.stdin.readline().strip(); "
         "print(f'Received={code}', flush=True); "
         "sys.exit(0 if code == 'VERIFY-999' else 2)"
     )
     start_resp = await client.post(
-        f"/api/v1/identities/{identity_id}/connect/gemini",
+        f"/api/v1/identities/{identity_id}/connect/antigravity",
         json={
             "login_command": [sys.executable, "-u", "-c", fake_cli],
             "completion_command": [sys.executable, "-c", "print('ok')"],
-            "prompt_mode": "stdin",
+            "prompt_mode": "arg",
         },
     )
     assert start_resp.status_code == 200
@@ -194,7 +210,7 @@ async def test_interactive_login_flow_extracts_url_code_and_provisions_account(
         session_id,
         lambda s: s["auth_url"] is not None and s["device_code"] is not None,
     )
-    assert ready["auth_url"] == "https://accounts.example.com/oauth?step=1"
+    assert ready["auth_url"] == long_url
     assert ready["device_code"] == "ABCD-1234"
     assert ready["status"] == "awaiting_user"
 
@@ -212,21 +228,19 @@ async def test_interactive_login_flow_extracts_url_code_and_provisions_account(
     assert done["status"] == "authenticated"
     assert done["created_account_id"] is not None
 
-    # Verify auto-created account is linked to identity & attached to gemini-pool + default.
     accounts = (await client.get("/api/v1/accounts")).json()
     linked = [a for a in accounts if a["id"] == done["created_account_id"]]
     assert len(linked) == 1
     assert linked[0]["identity_id"] == identity_id
-    assert linked[0]["provider"] == "gemini"
+    assert linked[0]["provider"] == "antigravity"
     assert linked[0]["auth_type"] == "cli_bridge"
-    assert set(linked[0]["pool_names"]) == {"gemini-pool", "default"}
+    assert set(linked[0]["pool_names"]) == {"antigravity-pool", "default"}
     assert linked[0]["has_credentials"] is True
 
-    # Identity endpoint shows Gemini slot connected.
     identities = (await client.get("/api/v1/identities")).json()
-    gemini_slot = next(s for s in identities[0]["services"] if s["service"] == "gemini")
-    assert gemini_slot["connected"] is True
-    assert gemini_slot["account_id"] == done["created_account_id"]
+    agy_slot = next(s for s in identities[0]["services"] if s["service"] == "antigravity")
+    assert agy_slot["connected"] is True
+    assert agy_slot["account_id"] == done["created_account_id"]
     _ = db_session
 
 
@@ -257,7 +271,6 @@ async def test_login_session_confirm_after_repl_and_cancel(client: AsyncClient) 
     assert confirmed["status"] == "authenticated"
     assert confirmed["created_account_id"] is not None
 
-    # Test cancel flow.
     cancel_start = await client.post(
         f"/api/v1/identities/{identity_id}/connect/copilot",
         json={"login_command": [sys.executable, "-u", "-c", "import time; time.sleep(30)"]},
@@ -280,7 +293,7 @@ async def test_cli_bridge_ansi_strip_and_parallel_isolated_execution(tmp_path: P
         "import os, sys, time; "
         "prompt = sys.stdin.read().strip(); "
         "time.sleep(0.05); "
-        "print(f\"\\x1b[32m{os.environ['CODEX_HOME']}|{os.environ['HOME']}|{prompt}\\x1b[0m\")"
+        "print(f\"\\x1b[32m{os.environ['CODEX_HOME']}|{os.environ['COPILOT_HOME']}|{prompt}\\x1b[0m\")"
     )
     p1 = CLIBridgeProvider(
         provider="codex",
@@ -302,20 +315,38 @@ async def test_cli_bridge_ansi_strip_and_parallel_isolated_execution(tmp_path: P
     r1, r2 = await asyncio.gather(p1.generate(_req("task-1")), p2.generate(_req("task-2")))
     assert "\x1b[" not in r1.content
     assert str(dir_1 / "codex") in r1.content
+    assert str(dir_1 / "copilot") in r1.content
     assert str(dir_2 / "codex") in r2.content
+    assert str(dir_2 / "copilot") in r2.content
     assert r1.content.endswith("|task-1")
     assert r2.content.endswith("|task-2")
 
 
 @pytest.mark.asyncio
-async def test_cli_doctor_endpoint(client: AsyncClient) -> None:
-    """CLI Doctor returns status metadata for gemini, codex, and copilot."""
+async def test_cli_doctor_endpoint_and_local_bin_fallback(
+    client: AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI Doctor returns antigravity/codex/copilot and detects ~/.local/bin with minimal PATH."""
     resp = await client.get("/api/v1/identities/cli-status")
     assert resp.status_code == 200
     items = resp.json()
-    assert [item["service"] for item in items] == ["gemini", "codex", "copilot"]
+    assert [item["service"] for item in items] == ["antigravity", "codex", "copilot"]
     for item in items:
         assert isinstance(item["installed"], bool)
         assert item["install_hint"]
         assert len(item["default_login_cmd"]) >= 1
         assert len(item["default_run_cmd"]) >= 1
+
+    # Simulate non-login shell where ~/.local/bin is missing from PATH.
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    fake_agy = local_bin / "agy-test-bin"
+    fake_agy.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    resolved = resolve_host_binary("agy-test-bin", search_path="/usr/bin:/bin")
+    assert resolved == str(fake_agy)
