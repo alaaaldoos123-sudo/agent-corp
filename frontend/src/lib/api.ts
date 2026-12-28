@@ -17,6 +17,81 @@ export type AccountStatus = "active" | "cooldown" | "expired" | "disabled";
 
 export type PoolStrategy = "round_robin" | "least_busy" | "failover" | "priority";
 
+export type ServiceName = "gemini" | "codex" | "copilot";
+
+export type LoginSessionStatus =
+  | "starting"
+  | "awaiting_user"
+  | "authenticated"
+  | "failed"
+  | "cancelled";
+
+export interface CLIStatusRead {
+  service: ServiceName;
+  display_name: string;
+  installed: boolean;
+  detected_binary: string | null;
+  binary_path: string | null;
+  default_login_cmd: string[];
+  default_run_cmd: string[];
+  default_prompt_mode: "arg" | "stdin";
+  default_pool: string;
+  install_hint: string;
+}
+
+export interface IdentityServiceSlot {
+  service: ServiceName;
+  display_name: string;
+  connected: boolean;
+  account_id: string | null;
+  account_status: AccountStatus | null;
+  pool_names: string[];
+  default_pool: string;
+}
+
+export interface AccountIdentityCreatePayload {
+  label: string;
+  email?: string | null;
+  notes?: string | null;
+}
+
+export interface AccountIdentityRead {
+  id: string;
+  slug: string;
+  label: string;
+  email: string | null;
+  profile_dir: string;
+  notes: string | null;
+  services: IdentityServiceSlot[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConnectServicePayload {
+  login_command?: string[];
+  completion_command?: string[];
+  prompt_mode?: "arg" | "stdin";
+}
+
+export interface LoginSessionRead {
+  session_id: string;
+  identity_id: string;
+  identity_label: string;
+  service: ServiceName;
+  status: LoginSessionStatus;
+  auth_url: string | null;
+  device_code: string | null;
+  output_lines: string[];
+  login_command: string[];
+  completion_command: string[];
+  prompt_mode: "arg" | "stdin";
+  created_account_id: string | null;
+  error_message: string | null;
+  exit_code: number | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
 export interface HealthResponse {
   status: "ok" | "degraded";
   app_name: string;
@@ -64,6 +139,7 @@ export interface SkillListResponse {
 
 export interface AccountRead {
   id: string;
+  identity_id: string | null;
   label: string;
   provider: ProviderType;
   auth_type: AuthType;
@@ -284,5 +360,68 @@ export function gatewayComplete(
   return fetchJson<GatewayCompleteResponse>("/gateway/complete", {
     method: "POST",
     body: payload,
+  });
+}
+
+export function fetchCLIStatus(signal?: AbortSignal): Promise<CLIStatusRead[]> {
+  return fetchJson<CLIStatusRead[]>("/identities/cli-status", { signal });
+}
+
+export function fetchIdentities(signal?: AbortSignal): Promise<AccountIdentityRead[]> {
+  return fetchJson<AccountIdentityRead[]>("/identities", { signal });
+}
+
+export function createIdentity(
+  payload: AccountIdentityCreatePayload
+): Promise<AccountIdentityRead> {
+  return fetchJson<AccountIdentityRead>("/identities", { method: "POST", body: payload });
+}
+
+export function deleteIdentity(
+  identityId: string,
+  deleteAccounts = false
+): Promise<void> {
+  const qs = deleteAccounts ? "?delete_accounts=true" : "";
+  return fetchJson<void>(`/identities/${identityId}${qs}`, { method: "DELETE" });
+}
+
+export function startIdentityLogin(
+  identityId: string,
+  service: ServiceName,
+  payload?: ConnectServicePayload
+): Promise<LoginSessionRead> {
+  return fetchJson<LoginSessionRead>(`/identities/${identityId}/connect/${service}`, {
+    method: "POST",
+    body: payload ?? {},
+  });
+}
+
+export function fetchLoginSession(
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<LoginSessionRead> {
+  return fetchJson<LoginSessionRead>(`/identities/login-sessions/${sessionId}`, { signal });
+}
+
+export function sendLoginSessionInput(
+  sessionId: string,
+  text: string,
+  appendNewline = true
+): Promise<LoginSessionRead> {
+  return fetchJson<LoginSessionRead>(`/identities/login-sessions/${sessionId}/input`, {
+    method: "POST",
+    body: { text, append_newline: appendNewline },
+  });
+}
+
+export function confirmLoginSession(sessionId: string): Promise<LoginSessionRead> {
+  return fetchJson<LoginSessionRead>(`/identities/login-sessions/${sessionId}/confirm`, {
+    method: "POST",
+  });
+}
+
+export function cancelLoginSession(sessionId: string): Promise<LoginSessionRead> {
+  return fetchJson<LoginSessionRead>(`/identities/login-sessions/${sessionId}/cancel`, {
+    method: "POST",
   });
 }

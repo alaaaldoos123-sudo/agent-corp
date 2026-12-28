@@ -1,23 +1,31 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
+  type AccountIdentityRead,
   type AccountPoolRead,
   type AccountRead,
   type AccountStatus,
   type AccountTestResponse,
   type AuthType,
+  type CLIStatusRead,
   type PoolStrategy,
   type ProviderType,
+  type ServiceName,
   createAccount,
+  createIdentity,
   createPool,
   deleteAccount,
+  deleteIdentity,
   deletePool,
   resetAccountStatus,
   testAccount,
 } from "../lib/api";
+import LoginSessionModal from "./LoginSessionModal";
 
 interface AccountsPoolsTabProps {
   accounts: AccountRead[];
   pools: AccountPoolRead[];
+  identities: AccountIdentityRead[];
+  cliStatuses: CLIStatusRead[];
   onChanged: () => Promise<void>;
 }
 
@@ -59,12 +67,26 @@ function formatRemaining(cooldownUntil: string | null, nowMs: number): string | 
 export default function AccountsPoolsTab({
   accounts,
   pools,
+  identities,
+  cliStatuses,
   onChanged,
 }: AccountsPoolsTabProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, AccountTestResponse>>({});
+  const [copiedHint, setCopiedHint] = useState<string | null>(null);
+
+  // Identity modal & login modal state
+  const [showIdentityModal, setShowIdentityModal] = useState(false);
+  const [idLabel, setIdLabel] = useState("");
+  const [idEmail, setIdEmail] = useState("");
+  const [idNotes, setIdNotes] = useState("");
+  const [creatingIdentity, setCreatingIdentity] = useState(false);
+  const [activeLogin, setActiveLogin] = useState<{
+    identity: AccountIdentityRead;
+    service: ServiceName;
+  } | null>(null);
 
   // Create Pool form state
   const [showPoolForm, setShowPoolForm] = useState(false);
@@ -241,6 +263,51 @@ export default function AccountsPoolsTab({
     }
   };
 
+  const handleCreateIdentity = async (event: FormEvent) => {
+    event.preventDefault();
+    setActionError(null);
+    setCreatingIdentity(true);
+    try {
+      await createIdentity({
+        label: idLabel.trim(),
+        email: idEmail.trim() || null,
+        notes: idNotes.trim() || null,
+      });
+      setIdLabel("");
+      setIdEmail("");
+      setIdNotes("");
+      setShowIdentityModal(false);
+      await onChanged();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to create identity.");
+    } finally {
+      setCreatingIdentity(false);
+    }
+  };
+
+  const handleDeleteIdentity = async (identityId: string) => {
+    setActionError(null);
+    setBusyId(identityId);
+    try {
+      await deleteIdentity(identityId, false);
+      await onChanged();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to delete identity.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCopyInstall = async (service: string, hint: string) => {
+    try {
+      await navigator.clipboard.writeText(hint);
+      setCopiedHint(service);
+      window.setTimeout(() => setCopiedHint(null), 1600);
+    } catch {
+      setCopiedHint(null);
+    }
+  };
+
   const handleDeleteAccount = async (accountId: string) => {
     setActionError(null);
     setBusyId(accountId);
@@ -271,6 +338,174 @@ export default function AccountsPoolsTab({
           </button>
         </div>
       )}
+
+      {/* CLI Doctor Banner */}
+      <section
+        aria-label="CLI Doctor status"
+        className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            CLI Doctor (WSL)
+          </h2>
+          <span className="text-[11px] text-slate-500">
+            Browser / device login requires no API keys
+          </span>
+        </div>
+        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+          {cliStatuses.map((item) => (
+            <div
+              key={item.service}
+              className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-white">{item.display_name}</span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${
+                    item.installed
+                      ? "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30"
+                      : "bg-amber-500/15 text-amber-300 ring-amber-500/30"
+                  }`}
+                >
+                  {item.installed ? "installed" : "missing"}
+                </span>
+              </div>
+              {item.installed ? (
+                <p className="mt-1.5 truncate font-mono text-[11px] text-slate-400">
+                  {item.binary_path}
+                </p>
+              ) : (
+                <div className="mt-2 flex items-center gap-2">
+                  <code className="min-w-0 flex-1 truncate rounded bg-slate-900 px-2 py-1 font-mono text-[10px] text-amber-200">
+                    {item.install_hint}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyInstall(item.service, item.install_hint)}
+                    className="shrink-0 rounded bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-slate-700"
+                  >
+                    {copiedHint === item.service ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Account Identities Section */}
+      <section aria-labelledby="identities-heading" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 id="identities-heading" className="text-lg font-semibold text-white">
+              Google / Multi-Service Identities
+            </h2>
+            <p className="text-sm text-slate-400">
+              One isolated profile per Google account powering Gemini, ChatGPT/Codex, and
+              GitHub Copilot side-by-side without session collisions.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowIdentityModal(true)}
+            className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500"
+          >
+            + Add Identity
+          </button>
+        </div>
+
+        {identities.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-slate-800 p-6 text-center text-sm text-slate-400">
+            No identities added yet. Click{" "}
+            <strong className="text-slate-200">+ Add Identity</strong> to create your first
+            isolated Google profile and connect Gemini, Codex, and Copilot.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+            {identities.map((identity) => (
+              <article
+                key={identity.id}
+                className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-semibold text-white">
+                        {identity.label}
+                      </h3>
+                      <code className="rounded bg-slate-950 px-2 py-0.5 text-[11px] text-slate-400 ring-1 ring-inset ring-slate-800">
+                        {identity.slug}
+                      </code>
+                    </div>
+                    {identity.email && (
+                      <p className="mt-0.5 text-xs text-slate-400">{identity.email}</p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyId === identity.id}
+                    onClick={() => void handleDeleteIdentity(identity.id)}
+                    className="text-xs font-medium text-rose-300 hover:text-rose-200 disabled:opacity-50"
+                  >
+                    Delete
+                  </button>
+                </div>
+
+                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  {identity.services.map((slot) => {
+                    const statusLabel = !slot.connected
+                      ? "Not Connected"
+                      : slot.account_status === "active"
+                        ? "Connected · Active"
+                        : slot.account_status === "cooldown"
+                          ? "Cooldown"
+                          : slot.account_status === "expired"
+                            ? "Expired"
+                            : String(slot.account_status ?? "Connected");
+                    const badgeClass = !slot.connected
+                      ? "bg-slate-800 text-slate-400 ring-slate-700"
+                      : slot.account_status === "active"
+                        ? "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30"
+                        : slot.account_status === "cooldown"
+                          ? "bg-amber-500/15 text-amber-300 ring-amber-500/30"
+                          : "bg-rose-500/15 text-rose-300 ring-rose-500/30";
+
+                    return (
+                      <div
+                        key={slot.service}
+                        className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3"
+                      >
+                        <div>
+                          <p className="text-xs font-semibold text-white">
+                            {slot.display_name}
+                          </p>
+                          <span
+                            className={`mt-1.5 inline-block rounded-full px-2 py-0.5 text-[10px] font-medium ring-1 ring-inset ${badgeClass}`}
+                          >
+                            {statusLabel}
+                          </span>
+                          <p className="mt-1.5 text-[10px] text-slate-500">
+                            pool: {slot.default_pool}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setActiveLogin({ identity, service: slot.service })
+                          }
+                          className="mt-3 w-full rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-indigo-200 ring-1 ring-inset ring-slate-700 transition hover:bg-slate-700"
+                        >
+                          {slot.connected ? "Reconnect" : "Connect"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Pools Section */}
       <section aria-labelledby="pools-heading" className="space-y-4">
@@ -575,6 +810,91 @@ export default function AccountsPoolsTab({
           </div>
         )}
       </section>
+
+      {/* Add Identity Modal */}
+      {showIdentityModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="add-identity-title"
+          className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-4">
+              <h3 id="add-identity-title" className="text-base font-semibold text-white">
+                Add Google / Multi-Service Identity
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowIdentityModal(false)}
+                className="text-sm text-slate-400 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleCreateIdentity(e)} className="mt-4 space-y-4">
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium text-slate-300">Label</span>
+                <input
+                  type="text"
+                  required
+                  value={idLabel}
+                  onChange={(e) => setIdLabel(e.target.value)}
+                  placeholder="Google 01"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+              </label>
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium text-slate-300">Email (optional)</span>
+                <input
+                  type="email"
+                  value={idEmail}
+                  onChange={(e) => setIdEmail(e.target.value)}
+                  placeholder="user1@gmail.com"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+              </label>
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium text-slate-300">Notes (optional)</span>
+                <input
+                  type="text"
+                  value={idNotes}
+                  onChange={(e) => setIdNotes(e.target.value)}
+                  placeholder="Personal Pro / Free tier"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                />
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowIdentityModal(false)}
+                  className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingIdentity}
+                  className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {creatingIdentity ? "Creating…" : "Create Identity"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Interactive Login Modal */}
+      {activeLogin && (
+        <LoginSessionModal
+          identity={activeLogin.identity}
+          service={activeLogin.service}
+          cliStatus={cliStatuses.find((s) => s.service === activeLogin.service)}
+          onClose={() => setActiveLogin(null)}
+          onAuthenticated={onChanged}
+        />
+      )}
 
       {/* Add Account Modal */}
       {showAccountModal && (

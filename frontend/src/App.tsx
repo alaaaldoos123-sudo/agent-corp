@@ -2,14 +2,18 @@ import { useCallback, useEffect, useState } from "react";
 import AccountsPoolsTab from "./components/AccountsPoolsTab";
 import RoutingPlaygroundTab from "./components/RoutingPlaygroundTab";
 import {
+  type AccountIdentityRead,
   type AccountPoolRead,
   type AccountRead,
   type AgentDefinition,
+  type CLIStatusRead,
   type HealthResponse,
   type SkillDefinition,
   fetchAccounts,
   fetchAgents,
+  fetchCLIStatus,
   fetchHealth,
+  fetchIdentities,
   fetchPools,
   fetchSkills,
 } from "./lib/api";
@@ -44,6 +48,8 @@ export default function App() {
   const [skills, setSkills] = useState<SkillDefinition[]>([]);
   const [accounts, setAccounts] = useState<AccountRead[]>([]);
   const [pools, setPools] = useState<AccountPoolRead[]>([]);
+  const [identities, setIdentities] = useState<AccountIdentityRead[]>([]);
+  const [cliStatuses, setCliStatuses] = useState<CLIStatusRead[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
@@ -53,18 +59,23 @@ export default function App() {
     setLoading(true);
     setError(null);
     try {
-      const [healthData, agentData, skillData, accountData, poolData] = await Promise.all([
-        fetchHealth(signal),
-        fetchAgents(signal),
-        fetchSkills(signal),
-        fetchAccounts(signal),
-        fetchPools(signal),
-      ]);
+      const [healthData, agentData, skillData, accountData, poolData, idData, cliData] =
+        await Promise.all([
+          fetchHealth(signal),
+          fetchAgents(signal),
+          fetchSkills(signal),
+          fetchAccounts(signal),
+          fetchPools(signal),
+          fetchIdentities(signal),
+          fetchCLIStatus(signal),
+        ]);
       setHealth(healthData);
       setAgents(agentData.agents);
       setSkills(skillData.skills);
       setAccounts(accountData);
       setPools(poolData);
+      setIdentities(idData);
+      setCliStatuses(cliData);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
@@ -108,7 +119,7 @@ export default function App() {
                   AgentCorp
                 </h1>
                 <span className="rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-xs font-medium text-indigo-200 ring-1 ring-inset ring-indigo-500/30">
-                  Phase 1 · Accounts Hub
+                  Phase 1.5 · Identities &amp; Vault
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -204,6 +215,8 @@ export default function App() {
           <AccountsPoolsTab
             accounts={accounts}
             pools={pools}
+            identities={identities}
+            cliStatuses={cliStatuses}
             onChanged={async () => {
               await loadSnapshot();
             }}
