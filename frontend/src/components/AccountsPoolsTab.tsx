@@ -40,8 +40,9 @@ const STATUS_BADGE: Record<AccountStatus, string> = {
 
 const PROVIDERS: Array<{ value: ProviderType; label: string }> = [
   { value: "mock", label: "Mock (Zero-Cost Demo / Test)" },
+  { value: "antigravity", label: "Antigravity CLI (agy)" },
   { value: "openai_compatible", label: "OpenAI-Compatible Gateway" },
-  { value: "gemini", label: "Google Gemini" },
+  { value: "gemini", label: "Google Gemini (REST API)" },
   { value: "codex", label: "Codex / OpenAI Proxy" },
   { value: "copilot", label: "GitHub Copilot" },
   { value: "anthropic", label: "Anthropic (Proxy/API)" },
@@ -401,8 +402,8 @@ export default function AccountsPoolsTab({
               Google / Multi-Service Identities
             </h2>
             <p className="text-sm text-slate-400">
-              One isolated profile per Google account powering Gemini, ChatGPT/Codex, and
-              GitHub Copilot side-by-side without session collisions.
+              One isolated profile per Google account powering Antigravity (agy), Codex, and
+              standalone GitHub Copilot side-by-side without session collisions.
             </p>
           </div>
           <button
@@ -418,7 +419,7 @@ export default function AccountsPoolsTab({
           <div className="rounded-2xl border border-dashed border-slate-800 p-6 text-center text-sm text-slate-400">
             No identities added yet. Click{" "}
             <strong className="text-slate-200">+ Add Identity</strong> to create your first
-            isolated Google profile and connect Gemini, Codex, and Copilot.
+            isolated Google profile and connect Antigravity (agy), Codex, and Copilot.
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
@@ -1034,7 +1035,11 @@ export default function AccountsPoolsTab({
                       required
                       value={accCliCommand}
                       onChange={(e) => setAccCliCommand(e.target.value)}
-                      placeholder="gemini --prompt"
+                      placeholder={
+                        accProvider === "antigravity"
+                          ? "agy --output-format text -p"
+                          : "codex exec --skip-git-repo-check --ephemeral --color never"
+                      }
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
                     />
                   </label>

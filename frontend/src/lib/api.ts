@@ -1,5 +1,6 @@
 export type ProviderType =
   | "gemini"
+  | "antigravity"
   | "copilot"
   | "codex"
   | "openai_compatible"
@@ -17,7 +18,7 @@ export type AccountStatus = "active" | "cooldown" | "expired" | "disabled";
 
 export type PoolStrategy = "round_robin" | "least_busy" | "failover" | "priority";
 
-export type ServiceName = "gemini" | "codex" | "copilot";
+export type ServiceName = "antigravity" | "codex" | "copilot";
 
 export type LoginSessionStatus =
   | "starting"

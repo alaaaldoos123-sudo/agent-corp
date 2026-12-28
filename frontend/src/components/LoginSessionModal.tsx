@@ -20,9 +20,9 @@ interface LoginSessionModalProps {
 }
 
 const SERVICE_TITLES: Record<ServiceName, string> = {
-  gemini: "Gemini CLI",
-  codex: "Codex CLI (ChatGPT)",
-  copilot: "GitHub / Copilot CLI",
+  antigravity: "Antigravity (agy)",
+  codex: "Codex (codex)",
+  copilot: "Copilot (copilot)",
 };
 
 function splitCommand(raw: string): string[] {
@@ -90,11 +90,12 @@ export default function LoginSessionModal({
     };
   }, [session, isTerminalState, onAuthenticated]);
 
+  const lastOutputLine = session?.output_lines[session.output_lines.length - 1];
   useEffect(() => {
     if (outputRef.current) {
       outputRef.current.scrollTop = outputRef.current.scrollHeight;
     }
-  }, [session?.output_lines]);
+  }, [session?.output_lines.length, lastOutputLine]);
 
   const handleStart = async () => {
     setError(null);
@@ -240,6 +241,15 @@ export default function LoginSessionModal({
                 </code>{" "}
                 so OAuth links and device codes appear right here.
               </p>
+
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 text-xs">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  Command to execute
+                </p>
+                <code className="mt-1 block break-all font-mono text-indigo-200">
+                  {loginCmd.trim() || service}
+                </code>
+              </div>
 
               <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3">
                 <button
