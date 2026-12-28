@@ -11,6 +11,8 @@ import os
 import pty
 import re
 import signal
+import struct
+import termios
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -117,7 +119,9 @@ class LoginSessionState:
             stripped = line.rstrip()
             if stripped:
                 self.output_lines.append(stripped)
-        self._scan_tokens(cleaned)
+                self._scan_tokens(stripped)
+        if self.partial_line.strip():
+            self._scan_tokens(self.partial_line)
         if self.status == "starting" and (
             self.auth_url or self.device_code or self.output_lines or self.partial_line.strip()
         ):
@@ -131,10 +135,12 @@ class LoginSessionState:
         self.partial_line = ""
 
     def _scan_tokens(self, text: str) -> None:
-        if self.auth_url is None:
-            url = _extract_auth_url(text)
-            if url:
-                self.auth_url = url
+        url = _extract_auth_url(text)
+        if url and (
+            self.auth_url is None
+            or (url.startswith(self.auth_url) and len(url) > len(self.auth_url))
+        ):
+            self.auth_url = url
         if self.device_code is None:
             code = _extract_device_code(text)
             if code:
@@ -230,6 +236,9 @@ class LoginSessionManager:
         isolated_env = build_isolated_env(profile_dir)
 
         master_fd, slave_fd = pty.openpty()
+        # Use a wide PTY so long Google/OpenAI OAuth URLs never hard-wrap mid-URL.
+        with contextlib.suppress(OSError):
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 4096, 0, 0))
         flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
         fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
 

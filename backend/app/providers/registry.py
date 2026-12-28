@@ -40,7 +40,7 @@ class ProviderRegistry:
                 credentials=creds,
             )
 
-        if account.auth_type == AuthType.CLI_BRIDGE:
+        if account.auth_type == AuthType.CLI_BRIDGE or account.provider == ProviderType.ANTIGRAVITY:
             return CLIBridgeProvider(
                 provider=account.provider.value,
                 account_id=account.id,

@@ -13,13 +13,16 @@ from typing import Any, Literal
 
 from app.db.models import ProviderType
 
-ServiceName = Literal["gemini", "codex", "copilot"]
+ServiceName = Literal["antigravity", "codex", "copilot"]
 
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ANSI_SINGLE_RE = re.compile(r"\x1b[@-Z\\-_]")
 _SLUG_INVALID_RE = re.compile(r"[^a-z0-9]+")
 
+# Safe host variables inherited into isolated identity environments.
+# Host API keys, tokens, and DBUS_SESSION_BUS_ADDRESS are intentionally omitted so
+# accounts never leak credentials or collide inside a shared OS keyring.
 _SAFE_HOST_ENV_KEYS = (
     "PATH",
     "LANG",
@@ -42,12 +45,12 @@ _SAFE_HOST_ENV_KEYS = (
     "no_proxy",
 )
 
-_PROFILE_SUBDIRS = ("home", "config", "data", "cache", "codex", "gh", "gemini")
+_PROFILE_SUBDIRS = ("home", "config", "data", "cache", "codex", "copilot", "antigravity")
 
 
 @dataclass(frozen=True, slots=True)
 class ServicePreset:
-    """Default CLI login/completion configuration for an account-authenticated service."""
+    """Default CLI login/completion configuration verified against installed WSL CLIs."""
 
     service: ServiceName
     display_name: str
@@ -61,46 +64,53 @@ class ServicePreset:
 
 
 SERVICE_PRESETS: dict[ServiceName, ServicePreset] = {
-    "gemini": ServicePreset(
-        service="gemini",
-        display_name="Gemini CLI",
-        provider_type=ProviderType.GEMINI,
-        default_pool="gemini-pool",
-        default_login_cmd=("gemini",),
-        default_completion_cmd=("gemini", "-p"),
+    "antigravity": ServicePreset(
+        service="antigravity",
+        display_name="Antigravity (agy)",
+        provider_type=ProviderType.ANTIGRAVITY,
+        default_pool="antigravity-pool",
+        default_login_cmd=("agy", "-p", "Reply with OK"),
+        default_completion_cmd=("agy", "--output-format", "text", "-p"),
         default_prompt_mode="arg",
-        binary_candidates=("gemini",),
-        install_hint="npm install -g @google/gemini-cli",
+        binary_candidates=("agy",),
+        install_hint="Install Antigravity CLI into ~/.local/bin/agy",
     ),
     "codex": ServicePreset(
         service="codex",
-        display_name="Codex CLI (ChatGPT)",
+        display_name="Codex (codex)",
         provider_type=ProviderType.CODEX,
         default_pool="codex-pool",
         default_login_cmd=("codex", "login", "--device-auth"),
-        default_completion_cmd=("codex", "exec"),
+        default_completion_cmd=(
+            "codex",
+            "exec",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "--color",
+            "never",
+        ),
         default_prompt_mode="arg",
         binary_candidates=("codex",),
         install_hint="npm install -g @openai/codex",
     ),
     "copilot": ServicePreset(
         service="copilot",
-        display_name="GitHub / Copilot CLI",
+        display_name="Copilot (copilot)",
         provider_type=ProviderType.COPILOT,
         default_pool="copilot-pool",
-        default_login_cmd=("gh", "auth", "login", "--web", "--git-protocol", "https"),
-        default_completion_cmd=("copilot", "-p"),
+        default_login_cmd=("copilot", "login", "--device-code"),
+        default_completion_cmd=("copilot", "--silent", "--no-auto-update", "-p"),
         default_prompt_mode="arg",
-        binary_candidates=("copilot", "gh"),
-        install_hint="sudo apt install gh  # or: npm install -g @github/copilot",
+        binary_candidates=("copilot",),
+        install_hint="Install standalone GitHub Copilot CLI into ~/.local/bin/copilot",
     ),
 }
 
 DEFAULT_POOLS: tuple[tuple[str, str], ...] = (
     ("default", "Default pool seeded automatically on startup."),
-    ("gemini-pool", "Pool for Gemini CLI / API accounts."),
-    ("codex-pool", "Pool for ChatGPT / Codex accounts."),
-    ("copilot-pool", "Pool for GitHub Copilot accounts."),
+    ("antigravity-pool", "Pool for Antigravity CLI (agy) accounts."),
+    ("codex-pool", "Pool for OpenAI Codex CLI accounts."),
+    ("copilot-pool", "Pool for standalone GitHub Copilot CLI accounts."),
 )
 
 
@@ -118,27 +128,30 @@ def slugify_identity(label: str) -> str:
     return slug[:64] or "identity"
 
 
-def _host_search_path() -> str:
-    """Return host PATH augmented with common user-local CLI bin directories."""
-    existing = os.environ.get("PATH", "")
+def _host_search_path(base_path: str | None = None) -> str:
+    """Return PATH prepended with native Linux user-local CLI bin directories."""
+    existing = os.environ.get("PATH", "") if base_path is None else base_path
     parts = [p for p in existing.split(os.pathsep) if p]
     home = Path.home()
     extras = [
         str(home / ".local" / "bin"),
         str(home / ".npm-global" / "bin"),
     ]
-    for extra in reversed(extras):
-        if extra not in parts and Path(extra).is_dir():
-            parts.insert(0, extra)
-    return os.pathsep.join(parts)
+    # Place native Linux user bins ahead of existing PATH (e.g., before /mnt/c Windows shims)
+    # and ensure they are found even when uvicorn runs from a non-login shell.
+    deduped: list[str] = []
+    for candidate in (*extras, *parts):
+        if candidate not in deduped and Path(candidate).is_dir():
+            deduped.append(candidate)
+    return os.pathsep.join(deduped)
 
 
-def resolve_host_binary(executable: str) -> str | None:
-    """Resolve an executable against host PATH BEFORE switching to an isolated HOME."""
+def resolve_host_binary(executable: str, search_path: str | None = None) -> str | None:
+    """Resolve an executable using fallback user bin dirs + PATH BEFORE isolating HOME."""
     candidate = Path(executable)
     if candidate.is_file() and os.access(candidate, os.X_OK):
         return str(candidate)
-    return shutil.which(executable, path=_host_search_path())
+    return shutil.which(executable, path=_host_search_path(search_path))
 
 
 def _chmod_private_dir(path: Path) -> None:
@@ -171,8 +184,9 @@ def build_isolated_env(
 ) -> dict[str, str]:
     """Build a strictly isolated subprocess environment for one AccountIdentity.
 
-    Never inherits host API keys/tokens; keeps only safe locale/PATH/TLS/proxy variables
-    and forces `BROWSER=echo` so WSL CLIs print OAuth URLs instead of hanging on xdg-open.
+    Isolates `agy` (`HOME`, `XDG_CONFIG_HOME`), `codex` (`CODEX_HOME`), and standalone
+    `copilot` (`COPILOT_HOME`, `COPILOT_CACHE_HOME`, no `DBUS_SESSION_BUS_ADDRESS`).
+    Forces `BROWSER=echo` so WSL CLIs print OAuth URLs instead of hanging on xdg-open.
     """
     dirs = ensure_profile_dirs(profile_dir)
     source = base_env if base_env is not None else os.environ
@@ -183,7 +197,6 @@ def build_isolated_env(
         if val is not None:
             env[key] = str(val)
 
-    # Ensure host user-local CLI bins remain resolvable under isolated HOME.
     if base_env is None:
         env["PATH"] = _host_search_path()
 
@@ -192,8 +205,10 @@ def build_isolated_env(
     env["XDG_DATA_HOME"] = str(dirs["data"])
     env["XDG_CACHE_HOME"] = str(dirs["cache"])
     env["CODEX_HOME"] = str(dirs["codex"])
-    env["GH_CONFIG_DIR"] = str(dirs["gh"])
-    env["GEMINI_CLI_HOME"] = str(dirs["gemini"])
+    env["COPILOT_HOME"] = str(dirs["copilot"])
+    env["COPILOT_CACHE_HOME"] = str(dirs["cache"])
+    env["COPILOT_AUTO_UPDATE"] = "false"
+    env["COPILOT_TELEMETRY_DISABLED"] = "true"
     env["BROWSER"] = "echo"
     env["NO_COLOR"] = "1"
     env["CI"] = "0"
@@ -201,7 +216,7 @@ def build_isolated_env(
 
 
 def inspect_cli_status() -> list[dict[str, Any]]:
-    """Inspect installed CLI binaries for all supported interactive identity services."""
+    """Inspect installed CLI binaries for Antigravity, Codex, and standalone Copilot."""
     statuses: list[dict[str, Any]] = []
     for preset in SERVICE_PRESETS.values():
         binary_path: str | None = None

@@ -38,6 +38,7 @@ class ProviderType(enum.StrEnum):
     """Supported AI provider adapters."""
 
     GEMINI = "gemini"
+    ANTIGRAVITY = "antigravity"
     COPILOT = "copilot"
     CODEX = "codex"
     OPENAI_COMPATIBLE = "openai_compatible"

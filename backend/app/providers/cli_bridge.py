@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import time
@@ -29,8 +30,10 @@ _RATE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 _AUTH_ERROR_RE = re.compile(
-    r"(401|403|unauthorized|unauthenticated|token expired|auth(?:entication)? expired|"
-    r"not logged in|login required|invalid api key|permission denied)",
+    r"(401|403|unauthorized|unauthenticated|authentication required|"
+    r"please visit the url to log in|no authentication information found|"
+    r"token expired|auth(?:entication)? expired|not logged in|run [`']?codex login|"
+    r"login required|invalid api key|permission denied)",
     re.IGNORECASE,
 )
 
@@ -85,7 +88,7 @@ class CLIBridgeProvider(BaseProvider):
             )
 
         argv = [str(part) for part in raw_cmd]
-        # Resolve against host PATH BEFORE switching HOME to the identity profile dir.
+        # Resolve against host PATH + ~/.local/bin + ~/.npm-global/bin before isolating HOME.
         resolved = resolve_host_binary(argv[0])
         if resolved is None:
             raise ProviderAuthError(
@@ -109,14 +112,14 @@ class CLIBridgeProvider(BaseProvider):
     def _classify_failure(self, returncode: int, stderr_text: str, stdout_text: str) -> None:
         combined = f"{stderr_text}\n{stdout_text}".strip()
         snippet = combined[:400] if combined else f"CLI exited with status {returncode}."
-        if _RATE_LIMIT_RE.search(combined):
-            raise ProviderRateLimitError(
-                f"CLI rate limited (exit {returncode}): {snippet}",
-                provider=self._provider,
-            )
         if _AUTH_ERROR_RE.search(combined):
             raise ProviderAuthError(
                 f"CLI authentication error (exit {returncode}): {snippet}",
+                provider=self._provider,
+            )
+        if _RATE_LIMIT_RE.search(combined):
+            raise ProviderRateLimitError(
+                f"CLI rate limited (exit {returncode}): {snippet}",
                 provider=self._provider,
             )
         raise ProviderError(
@@ -126,6 +129,110 @@ class CLIBridgeProvider(BaseProvider):
             retryable=False,
         )
 
+    async def _kill_process(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+    async def _read_streams_with_auth_abort(
+        self,
+        proc: asyncio.subprocess.Process,
+        stdin_bytes: bytes | None,
+    ) -> tuple[str, str]:
+        """Read stdout/stderr concurrently and abort immediately if auth-required appears."""
+        if stdin_bytes is not None and proc.stdin is not None:
+            proc.stdin.write(stdin_bytes)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                await proc.stdin.drain()
+            proc.stdin.close()
+
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        auth_abort_event = asyncio.Event()
+
+        async def _pump_stdout() -> None:
+            assert proc.stdout is not None
+            while True:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    break
+                stdout_chunks.append(chunk)
+
+        async def _pump_stderr() -> None:
+            assert proc.stderr is not None
+            while True:
+                chunk = await proc.stderr.read(4096)
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+                cleaned_err = strip_ansi(b"".join(stderr_chunks).decode("utf-8", errors="replace"))
+                if _AUTH_ERROR_RE.search(cleaned_err):
+                    auth_abort_event.set()
+                    break
+
+        stdout_task = asyncio.create_task(_pump_stdout())
+        stderr_task = asyncio.create_task(_pump_stderr())
+        wait_task = asyncio.create_task(proc.wait())
+        abort_task = asyncio.create_task(auth_abort_event.wait())
+
+        try:
+            done, pending = await asyncio.wait(
+                [wait_task, abort_task],
+                return_when=asyncio.FIRST_COMPLETED,
+                timeout=self._timeout,
+            )
+
+            if auth_abort_event.is_set():
+                await self._kill_process(proc)
+                stderr_text = strip_ansi(
+                    b"".join(stderr_chunks).decode("utf-8", errors="replace")
+                ).strip()
+                raise ProviderAuthError(
+                    f"CLI authentication required: {stderr_text[:400]}",
+                    provider=self._provider,
+                )
+
+            if not done:
+                await self._kill_process(proc)
+                stderr_text = strip_ansi(
+                    b"".join(stderr_chunks).decode("utf-8", errors="replace")
+                ).strip()
+                if _AUTH_ERROR_RE.search(stderr_text):
+                    raise ProviderAuthError(
+                        f"CLI authentication required: {stderr_text[:400]}",
+                        provider=self._provider,
+                    )
+                if _RATE_LIMIT_RE.search(stderr_text):
+                    raise ProviderRateLimitError(
+                        f"CLI rate limited before timeout: {stderr_text[:400]}",
+                        provider=self._provider,
+                    )
+                raise ProviderTransientError(
+                    f"CLI command timed out after {self._timeout:.1f}s.",
+                    provider=self._provider,
+                )
+
+            abort_task.cancel()
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(stdout_task, stderr_task, return_exceptions=True),
+                    timeout=2.0,
+                )
+        finally:
+            for task in (stdout_task, stderr_task, wait_task, abort_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                stdout_task, stderr_task, wait_task, abort_task, return_exceptions=True
+            )
+
+        stdout_text = strip_ansi(b"".join(stdout_chunks).decode("utf-8", errors="replace")).strip()
+        stderr_text = strip_ansi(b"".join(stderr_chunks).decode("utf-8", errors="replace")).strip()
+        return stdout_text, stderr_text
+
     async def generate(self, request: ProviderRequest) -> ProviderResponse:
         prompt = _format_prompt(request)
         argv, stdin_bytes = self._command_argv(prompt=prompt)
@@ -134,7 +241,12 @@ class CLIBridgeProvider(BaseProvider):
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
-                stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else None,
+                # Use DEVNULL in arg mode so `codex exec` never blocks waiting on stdin EOF.
+                stdin=(
+                    asyncio.subprocess.PIPE
+                    if stdin_bytes is not None
+                    else asyncio.subprocess.DEVNULL
+                ),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
@@ -145,21 +257,7 @@ class CLIBridgeProvider(BaseProvider):
                 provider=self._provider,
             ) from exc
 
-        try:
-            stdout_raw, stderr_raw = await asyncio.wait_for(
-                proc.communicate(input=stdin_bytes),
-                timeout=self._timeout,
-            )
-        except TimeoutError as exc:
-            proc.kill()
-            await proc.communicate()
-            raise ProviderTransientError(
-                f"CLI command timed out after {self._timeout:.1f}s.",
-                provider=self._provider,
-            ) from exc
-
-        stdout_text = strip_ansi(stdout_raw.decode("utf-8", errors="replace")).strip()
-        stderr_text = strip_ansi(stderr_raw.decode("utf-8", errors="replace")).strip()
+        stdout_text, stderr_text = await self._read_streams_with_auth_abort(proc, stdin_bytes)
 
         if proc.returncode != 0:
             self._classify_failure(proc.returncode or 1, stderr_text, stdout_text)
@@ -191,7 +289,7 @@ class CLIBridgeProvider(BaseProvider):
             return HealthCheckResult(
                 ok=False,
                 latency_ms=elapsed,
-                detail=f"Executable '{executable}' not found in PATH.",
+                detail=f"Executable '{executable}' not found in PATH or ~/.local/bin.",
             )
 
         health_cmd = self._credentials.get("health_command")
@@ -207,6 +305,7 @@ class CLIBridgeProvider(BaseProvider):
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=self._build_env(),
