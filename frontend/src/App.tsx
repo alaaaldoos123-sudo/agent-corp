@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
+import AccountsPoolsTab from "./components/AccountsPoolsTab";
+import RoutingPlaygroundTab from "./components/RoutingPlaygroundTab";
 import {
+  type AccountPoolRead,
+  type AccountRead,
   type AgentDefinition,
   type HealthResponse,
   type SkillDefinition,
+  fetchAccounts,
   fetchAgents,
   fetchHealth,
+  fetchPools,
   fetchSkills,
 } from "./lib/api";
+
+type ActiveTab = "overview" | "accounts" | "playground";
 
 const OPERATING_MODES = [
   {
@@ -30,9 +38,12 @@ const OPERATING_MODES = [
 ] as const;
 
 export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [agents, setAgents] = useState<AgentDefinition[]>([]);
   const [skills, setSkills] = useState<SkillDefinition[]>([]);
+  const [accounts, setAccounts] = useState<AccountRead[]>([]);
+  const [pools, setPools] = useState<AccountPoolRead[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
@@ -42,14 +53,18 @@ export default function App() {
     setLoading(true);
     setError(null);
     try {
-      const [healthData, agentData, skillData] = await Promise.all([
+      const [healthData, agentData, skillData, accountData, poolData] = await Promise.all([
         fetchHealth(signal),
         fetchAgents(signal),
         fetchSkills(signal),
+        fetchAccounts(signal),
+        fetchPools(signal),
       ]);
       setHealth(healthData);
       setAgents(agentData.agents);
       setSkills(skillData.skills);
+      setAccounts(accountData);
+      setPools(poolData);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
@@ -73,6 +88,12 @@ export default function App() {
 
   const isHealthy = health?.status === "ok" && health.database === "connected";
 
+  const tabs: Array<{ id: ActiveTab; label: string }> = [
+    { id: "overview", label: "Overview (Agents & Skills)" },
+    { id: "accounts", label: `Accounts & Pools (${accounts.length}/${pools.length})` },
+    { id: "playground", label: "Routing Playground" },
+  ];
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <header className="sticky top-0 z-10 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur">
@@ -86,8 +107,8 @@ export default function App() {
                 <h1 className="text-lg font-semibold tracking-tight text-white">
                   AgentCorp
                 </h1>
-                <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-700">
-                  Phase 0 · Foundation
+                <span className="rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-xs font-medium text-indigo-200 ring-1 ring-inset ring-indigo-500/30">
+                  Phase 1 · Accounts Hub
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -120,7 +141,7 @@ export default function App() {
               {loading
                 ? "Checking backend…"
                 : isHealthy
-                  ? `API Online · DB ${health.database} · ${health.agents_count} Agents · ${health.skills_count} Skills`
+                  ? `API Online · ${health.accounts_count} Accounts · ${health.pools_count} Pools · ${health.agents_count} Agents`
                   : "Backend Offline"}
             </div>
 
@@ -134,6 +155,29 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        <nav
+          aria-label="Primary sections"
+          className="mx-auto flex max-w-7xl gap-1 overflow-x-auto px-6 pb-2"
+        >
+          {tabs.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-medium transition ${
+                  active
+                    ? "bg-indigo-500/20 text-indigo-200 ring-1 ring-inset ring-indigo-500/40"
+                    : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </nav>
       </header>
 
       <main className="mx-auto max-w-7xl space-y-10 px-6 py-8">
@@ -156,261 +200,273 @@ export default function App() {
           </section>
         )}
 
-        <section aria-labelledby="modes-heading" className="space-y-4">
-          <div className="flex items-end justify-between">
-            <div>
-              <h2
-                id="modes-heading"
-                className="text-sm font-semibold uppercase tracking-wider text-slate-400"
-              >
-                Supported Operating Modes
-              </h2>
-              <p className="mt-1 text-sm text-slate-400">
-                Agent personas bind to logical pools rather than hardcoded accounts,
-                keeping all three modes zero-code-change.
-              </p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            {OPERATING_MODES.map((mode) => (
-              <article
-                key={mode.id}
-                className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5"
-              >
-                <h3 className="text-sm font-semibold text-white">{mode.title}</h3>
-                <p className="mt-2 text-sm leading-relaxed text-slate-400">
-                  {mode.description}
+        {activeTab === "accounts" ? (
+          <AccountsPoolsTab
+            accounts={accounts}
+            pools={pools}
+            onChanged={async () => {
+              await loadSnapshot();
+            }}
+          />
+        ) : activeTab === "playground" ? (
+          <RoutingPlaygroundTab
+            pools={pools}
+            onAfterRun={async () => {
+              await loadSnapshot();
+            }}
+          />
+        ) : (
+          <>
+            <section aria-labelledby="modes-heading" className="space-y-4">
+              <div>
+                <h2
+                  id="modes-heading"
+                  className="text-sm font-semibold uppercase tracking-wider text-slate-400"
+                >
+                  Supported Operating Modes
+                </h2>
+                <p className="mt-1 text-sm text-slate-400">
+                  Agent personas bind to logical pools rather than hardcoded accounts,
+                  keeping all three modes zero-code-change.
                 </p>
-              </article>
-            ))}
-          </div>
-        </section>
+              </div>
 
-        <section aria-labelledby="agents-heading" className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2
-                id="agents-heading"
-                className="text-lg font-semibold text-white"
-              >
-                Virtual Employees
-              </h2>
-              <p className="text-sm text-slate-400">
-                Loaded declaratively from <code className="text-slate-300">/agents/*.yaml</code>{" "}
-                and synced safely into SQLite on startup.
-              </p>
-            </div>
-            <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-800">
-              {agents.length} loaded
-            </span>
-          </div>
-
-          {loading ? (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {[1, 2, 3].map((idx) => (
-                <div
-                  key={idx}
-                  className="h-56 animate-pulse rounded-2xl border border-slate-800/60 bg-slate-900/40"
-                />
-              ))}
-            </div>
-          ) : agents.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
-              No agents loaded yet.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {agents.map((agent) => {
-                const isExpanded = expandedAgent === agent.slug;
-                return (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                {OPERATING_MODES.map((mode) => (
                   <article
-                    key={agent.slug}
-                    className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5 transition hover:border-slate-700"
+                    key={mode.id}
+                    className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5"
                   >
-                    <div className="space-y-4">
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <h3 className="text-base font-semibold text-white">
-                            {agent.name}
-                          </h3>
-                          <p className="text-sm text-indigo-300">
-                            {agent.role_title}
-                          </p>
-                          <p className="mt-0.5 text-xs text-slate-400">
-                            {agent.department}
-                          </p>
-                        </div>
-                        <span className="shrink-0 rounded-full bg-indigo-500/15 px-2.5 py-1 text-xs font-medium text-indigo-200 ring-1 ring-inset ring-indigo-500/30">
-                          pool: {agent.preferred_pool}
-                        </span>
-                      </div>
+                    <h3 className="text-sm font-semibold text-white">{mode.title}</h3>
+                    <p className="mt-2 text-sm leading-relaxed text-slate-400">
+                      {mode.description}
+                    </p>
+                  </article>
+                ))}
+              </div>
+            </section>
 
-                      <div className="space-y-2">
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                          Linked Skills
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {agent.skills.map((skillSlug) => (
-                            <span
-                              key={skillSlug}
-                              className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-300 ring-1 ring-inset ring-emerald-500/20"
-                            >
-                              {skillSlug}
+            <section aria-labelledby="agents-heading" className="space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 id="agents-heading" className="text-lg font-semibold text-white">
+                    Virtual Employees
+                  </h2>
+                  <p className="text-sm text-slate-400">
+                    Loaded declaratively from{" "}
+                    <code className="text-slate-300">/agents/*.yaml</code> and synced
+                    safely into SQLite on startup.
+                  </p>
+                </div>
+                <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-800">
+                  {agents.length} loaded
+                </span>
+              </div>
+
+              {loading ? (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                  {[1, 2, 3].map((idx) => (
+                    <div
+                      key={idx}
+                      className="h-56 animate-pulse rounded-2xl border border-slate-800/60 bg-slate-900/40"
+                    />
+                  ))}
+                </div>
+              ) : agents.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
+                  No agents loaded yet.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                  {agents.map((agent) => {
+                    const isExpanded = expandedAgent === agent.slug;
+                    return (
+                      <article
+                        key={agent.slug}
+                        className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5 transition hover:border-slate-700"
+                      >
+                        <div className="space-y-4">
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <h3 className="text-base font-semibold text-white">
+                                {agent.name}
+                              </h3>
+                              <p className="text-sm text-indigo-300">
+                                {agent.role_title}
+                              </p>
+                              <p className="mt-0.5 text-xs text-slate-400">
+                                {agent.department}
+                              </p>
+                            </div>
+                            <span className="shrink-0 rounded-full bg-indigo-500/15 px-2.5 py-1 text-xs font-medium text-indigo-200 ring-1 ring-inset ring-indigo-500/30">
+                              pool: {agent.preferred_pool}
                             </span>
-                          ))}
+                          </div>
+
+                          <div className="space-y-2">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                              Linked Skills
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {agent.skills.map((skillSlug) => (
+                                <span
+                                  key={skillSlug}
+                                  className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-300 ring-1 ring-inset ring-emerald-500/20"
+                                >
+                                  {skillSlug}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="space-y-2">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                              Allowed Tools
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {agent.allowed_tools.map((tool) => (
+                                <code
+                                  key={tool}
+                                  className="rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 ring-1 ring-inset ring-slate-800"
+                                >
+                                  {tool}
+                                </code>
+                              ))}
+                            </div>
+                          </div>
+
+                          {isExpanded && (
+                            <div className="rounded-xl bg-slate-950 p-3 text-xs leading-relaxed text-slate-300 ring-1 ring-inset ring-slate-800">
+                              <pre className="whitespace-pre-wrap font-sans">
+                                {agent.system_prompt}
+                              </pre>
+                            </div>
+                          )}
                         </div>
-                      </div>
 
-                      <div className="space-y-2">
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                          Allowed Tools
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {agent.allowed_tools.map((tool) => (
-                            <code
-                              key={tool}
-                              className="rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 ring-1 ring-inset ring-slate-800"
-                            >
-                              {tool}
-                            </code>
-                          ))}
-                        </div>
-                      </div>
-
-                      {isExpanded && (
-                        <div className="rounded-xl bg-slate-950 p-3 text-xs leading-relaxed text-slate-300 ring-1 ring-inset ring-slate-800">
-                          <pre className="whitespace-pre-wrap font-sans">
-                            {agent.system_prompt}
-                          </pre>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="mt-5 flex items-center justify-between border-t border-slate-800/80 pt-3">
-                      <code className="text-[11px] text-slate-500">
-                        {agent.source_file}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedAgent(isExpanded ? null : agent.slug)
-                        }
-                        aria-expanded={isExpanded}
-                        className="text-xs font-medium text-indigo-300 transition hover:text-indigo-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
-                      >
-                        {isExpanded ? "Hide Prompt" : "View Prompt"}
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        <section aria-labelledby="skills-heading" className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2
-                id="skills-heading"
-                className="text-lg font-semibold text-white"
-              >
-                Domain Skills
-              </h2>
-              <p className="text-sm text-slate-400">
-                Reusable Markdown checklists parsed from{" "}
-                <code className="text-slate-300">/skills/*.md</code> with YAML
-                frontmatter.
-              </p>
-            </div>
-            <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-800">
-              {skills.length} loaded
-            </span>
-          </div>
-
-          {loading ? (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-              {[1, 2, 3].map((idx) => (
-                <div
-                  key={idx}
-                  className="h-44 animate-pulse rounded-2xl border border-slate-800/60 bg-slate-900/40"
-                />
-              ))}
-            </div>
-          ) : skills.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
-              No skills loaded yet.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-              {skills.map((skill) => {
-                const isExpanded = expandedSkill === skill.slug;
-                return (
-                  <article
-                    key={skill.slug}
-                    className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
-                  >
-                    <div className="space-y-3">
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <h3 className="text-base font-semibold text-white">
-                            {skill.name}
-                          </h3>
-                          <code className="text-xs text-slate-500">
-                            {skill.slug}
+                        <div className="mt-5 flex items-center justify-between border-t border-slate-800/80 pt-3">
+                          <code className="text-[11px] text-slate-500">
+                            {agent.source_file}
                           </code>
-                        </div>
-                        <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
-                          v{skill.version}
-                        </span>
-                      </div>
-
-                      <p className="text-sm leading-relaxed text-slate-400">
-                        {skill.description}
-                      </p>
-
-                      <div className="flex flex-wrap gap-1.5">
-                        {skill.tags.map((tag) => (
-                          <span
-                            key={tag}
-                            className="rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 ring-1 ring-inset ring-slate-800"
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedAgent(isExpanded ? null : agent.slug)
+                            }
+                            aria-expanded={isExpanded}
+                            className="text-xs font-medium text-indigo-300 transition hover:text-indigo-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
                           >
-                            #{tag}
-                          </span>
-                        ))}
-                      </div>
-
-                      {isExpanded && (
-                        <div className="max-h-72 overflow-y-auto rounded-xl bg-slate-950 p-3 text-xs leading-relaxed text-slate-300 ring-1 ring-inset ring-slate-800">
-                          <pre className="whitespace-pre-wrap font-mono text-[11px]">
-                            {skill.content}
-                          </pre>
+                            {isExpanded ? "Hide Prompt" : "View Prompt"}
+                          </button>
                         </div>
-                      )}
-                    </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
 
-                    <div className="mt-5 flex items-center justify-between border-t border-slate-800/80 pt-3">
-                      <code className="text-[11px] text-slate-500">
-                        {skill.source_file}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedSkill(isExpanded ? null : skill.slug)
-                        }
-                        aria-expanded={isExpanded}
-                        className="text-xs font-medium text-indigo-300 transition hover:text-indigo-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
+            <section aria-labelledby="skills-heading" className="space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 id="skills-heading" className="text-lg font-semibold text-white">
+                    Domain Skills
+                  </h2>
+                  <p className="text-sm text-slate-400">
+                    Reusable Markdown checklists parsed from{" "}
+                    <code className="text-slate-300">/skills/*.md</code> with YAML
+                    frontmatter.
+                  </p>
+                </div>
+                <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-800">
+                  {skills.length} loaded
+                </span>
+              </div>
+
+              {loading ? (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                  {[1, 2, 3].map((idx) => (
+                    <div
+                      key={idx}
+                      className="h-44 animate-pulse rounded-2xl border border-slate-800/60 bg-slate-900/40"
+                    />
+                  ))}
+                </div>
+              ) : skills.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
+                  No skills loaded yet.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                  {skills.map((skill) => {
+                    const isExpanded = expandedSkill === skill.slug;
+                    return (
+                      <article
+                        key={skill.slug}
+                        className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
                       >
-                        {isExpanded ? "Hide Checklist" : "View Checklist"}
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </section>
+                        <div className="space-y-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <h3 className="text-base font-semibold text-white">
+                                {skill.name}
+                              </h3>
+                              <code className="text-xs text-slate-500">
+                                {skill.slug}
+                              </code>
+                            </div>
+                            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
+                              v{skill.version}
+                            </span>
+                          </div>
+
+                          <p className="text-sm leading-relaxed text-slate-400">
+                            {skill.description}
+                          </p>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            {skill.tags.map((tag) => (
+                              <span
+                                key={tag}
+                                className="rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 ring-1 ring-inset ring-slate-800"
+                              >
+                                #{tag}
+                              </span>
+                            ))}
+                          </div>
+
+                          {isExpanded && (
+                            <div className="max-h-72 overflow-y-auto rounded-xl bg-slate-950 p-3 text-xs leading-relaxed text-slate-300 ring-1 ring-inset ring-slate-800">
+                              <pre className="whitespace-pre-wrap font-mono text-[11px]">
+                                {skill.content}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="mt-5 flex items-center justify-between border-t border-slate-800/80 pt-3">
+                          <code className="text-[11px] text-slate-500">
+                            {skill.source_file}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedSkill(isExpanded ? null : skill.slug)
+                            }
+                            aria-expanded={isExpanded}
+                            className="text-xs font-medium text-indigo-300 transition hover:text-indigo-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
+                          >
+                            {isExpanded ? "Hide Checklist" : "View Checklist"}
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </>
+        )}
       </main>
     </div>
   );
