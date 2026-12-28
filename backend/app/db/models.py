@@ -42,6 +42,7 @@ class ProviderType(enum.StrEnum):
     CODEX = "codex"
     OPENAI_COMPATIBLE = "openai_compatible"
     ANTHROPIC = "anthropic"
+    MOCK = "mock"
 
 
 class AuthType(enum.StrEnum):
@@ -166,7 +167,7 @@ class Account(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
     label: Mapped[str] = mapped_column(String(120), nullable=False)
     provider: Mapped[ProviderType] = mapped_column(
-        Enum(ProviderType, native_enum=False),
+        Enum(ProviderType, native_enum=False, create_constraint=False),
         nullable=False,
         index=True,
     )

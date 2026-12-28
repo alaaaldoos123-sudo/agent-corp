@@ -1,7 +1,8 @@
-"""Abstract provider and account-pool routing contracts (Phase 1 boundary)."""
+"""Abstract provider and account-pool routing contracts."""
 
 from __future__ import annotations
 
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Literal
 
@@ -15,6 +16,9 @@ __all__ = [
     "TokenUsage",
     "ProviderRequest",
     "ProviderResponse",
+    "HealthCheckResult",
+    "FailoverTraceEvent",
+    "RoutedResponse",
     "BaseProvider",
     "BasePoolRouter",
 ]
@@ -58,13 +62,45 @@ class ProviderResponse(BaseModel):
     raw_metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class HealthCheckResult(BaseModel):
+    """Result returned by a live provider connectivity/auth health check."""
+
+    ok: bool
+    latency_ms: float
+    detail: str
+
+
+class FailoverTraceEvent(BaseModel):
+    """Structured routing/failover event emitted during pool request execution."""
+
+    pool_name: str
+    account_id: str | None = None
+    account_label: str | None = None
+    provider: str | None = None
+    event: str
+    detail: str
+    retry_after: float | None = None
+
+
+class RoutedResponse(BaseModel):
+    """Completion payload paired with smart pool routing and failover metadata."""
+
+    response: ProviderResponse
+    used_account_id: str
+    used_account_label: str
+    used_pool_name: str
+    latency_ms: float
+    attempts: int
+    failover_trace: list[FailoverTraceEvent] = Field(default_factory=list)
+
+
 class BaseProvider(ABC):
-    """Abstract adapter interface implemented per AI provider in Phase 1."""
+    """Abstract adapter interface implemented per AI provider."""
 
     @property
     @abstractmethod
     def provider_name(self) -> str:
-        """Return canonical provider identifier (e.g., `gemini`, `copilot`)."""
+        """Return canonical provider identifier (e.g., `gemini`, `openai_compatible`)."""
 
     @abstractmethod
     async def generate(self, request: ProviderRequest) -> ProviderResponse:
@@ -73,6 +109,21 @@ class BaseProvider(ABC):
     @abstractmethod
     async def health_check(self) -> bool:
         """Verify provider reachability and credential validity."""
+
+    async def detailed_health_check(self) -> HealthCheckResult:
+        """Run a timed health check returning structured diagnostic detail."""
+        start = time.perf_counter()
+        try:
+            ok = await self.health_check()
+            elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+            return HealthCheckResult(
+                ok=ok,
+                latency_ms=elapsed_ms,
+                detail="Provider reachable and healthy." if ok else "Health check returned false.",
+            )
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+            return HealthCheckResult(ok=False, latency_ms=elapsed_ms, detail=str(exc))
 
 
 class BasePoolRouter(ABC):
