@@ -152,6 +152,128 @@ export interface AgentDefinition {
   allowed_tools: string[];
   system_prompt: string;
   source_file: string;
+  target_pool_name: string;
+  enabled_skills: string[];
+  max_steps: number;
+}
+
+export interface AgentBindingUpdatePayload {
+  target_pool_name?: string;
+  model_override?: string | null;
+  enabled_skills?: string[];
+  max_steps?: number;
+}
+
+export interface AgentBindingRead {
+  agent_id: string;
+  target_pool_name: string;
+  model_override: string | null;
+  enabled_skills_json: string[];
+  max_steps: number;
+  updated_at: string;
+}
+
+export type MissionMode = "read_only" | "safe_review";
+
+export interface WorkspaceRead {
+  id: string;
+  name: string;
+  root_path: string;
+  description: string | null;
+  default_mode: MissionMode;
+  exists: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceCreatePayload {
+  name: string;
+  root_path: string;
+  description?: string | null;
+  default_mode?: MissionMode;
+}
+
+export interface WorkspaceTreeResponse {
+  workspace_id: string;
+  root_path: string;
+  tree: string;
+}
+
+export interface RunStepRead {
+  id: string;
+  run_id: string;
+  step_number: number;
+  kind: "llm_call" | "tool_call" | "final_answer" | "error";
+  tool_name: string | null;
+  tool_args_json: string | null;
+  content: string;
+  account_label: string | null;
+  model_used: string | null;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface FileChangeProposalRead {
+  id: string;
+  run_id: string;
+  workspace_id: string;
+  relative_path: string;
+  action: "create" | "modify";
+  summary: string;
+  proposed_content: string;
+  unified_diff: string;
+  status: "pending" | "applied" | "rejected";
+  applied_at: string | null;
+  created_at: string;
+}
+
+export interface AgentRunRead {
+  id: string;
+  mission_id: string;
+  agent_id: string;
+  pool_name: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  final_output: string | null;
+  error_message: string | null;
+  total_steps: number;
+  total_latency_ms: number;
+  accounts_used: string[];
+  created_at: string;
+  completed_at: string | null;
+  steps: RunStepRead[];
+  proposals: FileChangeProposalRead[];
+}
+
+export interface MissionSummaryRead {
+  id: string;
+  workspace_id: string;
+  prompt: string;
+  mode: MissionMode;
+  status: "queued" | "running" | "completed" | "partial" | "failed" | "cancelled";
+  run_count: number;
+  completed_runs: number;
+  pending_proposals: number;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface MissionDetailRead {
+  id: string;
+  workspace_id: string;
+  prompt: string;
+  mode: MissionMode;
+  status: "queued" | "running" | "completed" | "partial" | "failed" | "cancelled";
+  created_at: string;
+  completed_at: string | null;
+  runs: AgentRunRead[];
+  proposals: FileChangeProposalRead[];
+}
+
+export interface MissionCreatePayload {
+  workspace_id: string;
+  prompt: string;
+  agent_ids: string[];
+  mode: MissionMode;
 }
 
 export interface AgentListResponse {
@@ -486,5 +608,62 @@ export function discoverModels(
   return fetchJson<DiscoverModelsResponse>("/accounts/discover-models", {
     method: "POST",
     body: payload,
+  });
+}
+
+export function updateAgentBinding(
+  agentId: string,
+  payload: AgentBindingUpdatePayload
+): Promise<AgentBindingRead> {
+  return fetchJson<AgentBindingRead>(`/agents/${agentId}/binding`, {
+    method: "PATCH",
+    body: payload,
+  });
+}
+
+export function fetchWorkspaces(signal?: AbortSignal): Promise<WorkspaceRead[]> {
+  return fetchJson<WorkspaceRead[]>("/workspaces", { signal });
+}
+
+export function createWorkspace(payload: WorkspaceCreatePayload): Promise<WorkspaceRead> {
+  return fetchJson<WorkspaceRead>("/workspaces", { method: "POST", body: payload });
+}
+
+export function deleteWorkspace(workspaceId: string): Promise<void> {
+  return fetchJson<void>(`/workspaces/${workspaceId}`, { method: "DELETE" });
+}
+
+export function fetchWorkspaceTree(workspaceId: string): Promise<WorkspaceTreeResponse> {
+  return fetchJson<WorkspaceTreeResponse>(`/workspaces/${workspaceId}/tree`);
+}
+
+export function fetchMissions(signal?: AbortSignal): Promise<MissionSummaryRead[]> {
+  return fetchJson<MissionSummaryRead[]>("/missions", { signal });
+}
+
+export function fetchMissionDetail(
+  missionId: string,
+  signal?: AbortSignal
+): Promise<MissionDetailRead> {
+  return fetchJson<MissionDetailRead>(`/missions/${missionId}`, { signal });
+}
+
+export function createMission(payload: MissionCreatePayload): Promise<MissionDetailRead> {
+  return fetchJson<MissionDetailRead>("/missions", { method: "POST", body: payload });
+}
+
+export function cancelMission(missionId: string): Promise<MissionDetailRead> {
+  return fetchJson<MissionDetailRead>(`/missions/${missionId}/cancel`, { method: "POST" });
+}
+
+export function applyProposal(proposalId: string): Promise<FileChangeProposalRead> {
+  return fetchJson<FileChangeProposalRead>(`/proposals/${proposalId}/apply`, {
+    method: "POST",
+  });
+}
+
+export function rejectProposal(proposalId: string): Promise<FileChangeProposalRead> {
+  return fetchJson<FileChangeProposalRead>(`/proposals/${proposalId}/reject`, {
+    method: "POST",
   });
 }

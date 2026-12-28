@@ -12,6 +12,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     Enum,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -377,3 +378,164 @@ class TaskEventLog(Base):
     )
 
     task: Mapped[TaskRun] = relationship(back_populates="event_logs")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Workspaces, Agent Bindings, Team Missions, Runs, Steps & Proposals
+# ---------------------------------------------------------------------------
+
+
+class Workspace(Base):
+    """Registered local project folder that virtual employees can inspect safely."""
+
+    __tablename__ = "workspaces"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    root_path: Mapped[str] = mapped_column(String(1024), unique=True, index=True, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    default_mode: Mapped[str] = mapped_column(String(32), default="safe_review", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class AgentBinding(Base):
+    """Runtime pool, model, skill, and step-limit binding per declarative agent blueprint."""
+
+    __tablename__ = "agent_bindings"
+
+    agent_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    target_pool_name: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
+    model_override: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    enabled_skills_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    max_steps: Mapped[int] = mapped_column(Integer, default=6, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class TeamMission(Base):
+    """Groups one or more parallel AgentRuns launched together on a single prompt."""
+
+    __tablename__ = "team_missions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), default="safe_review", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    runs: Mapped[list[AgentRun]] = relationship(
+        back_populates="mission",
+        cascade="all, delete-orphan",
+    )
+
+
+class AgentRun(Base):
+    """Single virtual employee's execution inside a TeamMission."""
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    mission_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("team_missions.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    agent_id: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
+    pool_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True, nullable=False)
+    final_output: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    total_steps: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_latency_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    accounts_used_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    mission: Mapped[TeamMission] = relationship(back_populates="runs")
+    steps: Mapped[list[RunStep]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        order_by="RunStep.step_number",
+    )
+    proposals: Mapped[list[FileChangeProposal]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        order_by="FileChangeProposal.created_at",
+    )
+
+
+class RunStep(Base):
+    """Audit trace entry for every LLM call, tool invocation, or final answer in an AgentRun."""
+
+    __tablename__ = "run_steps"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    run_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("agent_runs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    step_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    tool_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    tool_args_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    account_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    model_used: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    latency_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+    run: Mapped[AgentRun] = relationship(back_populates="steps")
+
+
+class FileChangeProposal(Base):
+    """Staged file creation/modification awaiting explicit user approval before disk write."""
+
+    __tablename__ = "file_change_proposals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    run_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("agent_runs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    relative_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    summary: Mapped[str] = mapped_column(String(500), nullable=False)
+    proposed_content: Mapped[str] = mapped_column(Text, nullable=False)
+    unified_diff: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True, nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+    run: Mapped[AgentRun] = relationship(back_populates="proposals")

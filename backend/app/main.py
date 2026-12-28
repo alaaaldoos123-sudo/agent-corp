@@ -16,9 +16,10 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.core.network import NetworkManager
 from app.core.security import FernetCredentialEncryptor
-from app.db.models import AccountPool, PoolStrategy
+from app.db.models import AccountPool, AgentBinding, PoolStrategy
 from app.db.session import build_engine, build_session_factory, init_db
 from app.engine.agent_loader import AgentLoader, sync_agents_to_db
+from app.engine.mission_manager import MissionManager
 from app.providers.auth_flows import LoginSessionManager
 from app.providers.presets import DEFAULT_POOLS
 from app.providers.registry import ProviderRegistry
@@ -44,6 +45,27 @@ async def _ensure_default_pools(session: AsyncSession) -> None:
     if created:
         await session.commit()
         logger.info("Seeded default account pool(s): %s", ", ".join(created))
+
+
+async def _ensure_default_bindings(session: AsyncSession, agent_loader: AgentLoader) -> None:
+    """Idempotently seed AgentBinding rows without overwriting user-saved bindings."""
+    existing_ids = set((await session.execute(select(AgentBinding.agent_id))).scalars().all())
+    created = 0
+    for agent in agent_loader.agents:
+        if agent.slug not in existing_ids:
+            session.add(
+                AgentBinding(
+                    agent_id=agent.slug,
+                    target_pool_name="default",
+                    model_override=agent.model_override,
+                    enabled_skills_json=list(agent.skills),
+                    max_steps=6,
+                )
+            )
+            created += 1
+    if created:
+        await session.commit()
+        logger.info("Seeded %d default agent binding(s).", created)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -86,9 +108,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             skills_dir=runtime_settings.skills_dir,
         )
         agents, _skills = loader.reload()
+        mission_manager = MissionManager(
+            session_factory=session_factory,
+            pool_router=pool_router,
+            agent_loader=loader,
+        )
 
         async with session_factory() as session:
             await _ensure_default_pools(session)
+            await _ensure_default_bindings(session, loader)
             sync_counts = await sync_agents_to_db(session, agents)
             logger.info("Agent YAML sync complete: %s", sync_counts)
 
@@ -101,10 +129,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.provider_registry = provider_registry
         app.state.pool_router = pool_router
         app.state.login_manager = login_manager
+        app.state.mission_manager = mission_manager
 
         try:
             yield
         finally:
+            await mission_manager.close_all()
             await login_manager.close_all()
             await engine.dispose()
             logger.info("Database engine disposed.")

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from app.core.config import REPO_ROOT
 from app.core.network import NetworkConfig, apply_network_env
 from app.providers.base import (
     BaseProvider,
@@ -40,10 +41,14 @@ _AUTH_ERROR_RE = re.compile(
 
 
 def _format_prompt(request: ProviderRequest) -> str:
-    """Flatten normalized chat messages into a clean CLI prompt string."""
+    """Format single- or multi-turn conversation messages cleanly for plain-text CLIs."""
     if len(request.messages) == 1:
         return request.messages[0].content
-    return "\n\n".join(f"[{msg.role.upper()}]\n{msg.content}" for msg in request.messages)
+    sections = [
+        f"### {msg.role.upper()}\n{msg.content}"
+        for msg in request.messages
+    ]
+    return "\n\n".join(sections) + "\n\n### ASSISTANT\n"
 
 
 class CLIBridgeProvider(BaseProvider):
@@ -67,6 +72,16 @@ class CLIBridgeProvider(BaseProvider):
     @property
     def provider_name(self) -> str:
         return self._provider
+
+    def _neutral_cwd(self) -> Path:
+        """Return an empty sandbox directory so agentic CLIs cannot touch the host repo directly."""
+        profile_dir_raw = self._credentials.get("profile_dir")
+        if isinstance(profile_dir_raw, str) and profile_dir_raw.strip():
+            cwd = Path(profile_dir_raw) / "sandbox_cwd"
+        else:
+            cwd = REPO_ROOT / "data" / "cli_sandbox_cwd"
+        cwd.mkdir(parents=True, exist_ok=True)
+        return cwd
 
     def _build_env(self) -> dict[str, str]:
         profile_dir_raw = self._credentials.get("profile_dir")
@@ -111,6 +126,11 @@ class CLIBridgeProvider(BaseProvider):
             argv = [part.replace("{prompt}", prompt) for part in argv]
             return argv, None
         if prompt_mode == "arg":
+            encoded_prompt = prompt.encode("utf-8")
+            # Avoid Linux E2BIG when multi-step agent transcripts grow large on `codex exec`.
+            if len(encoded_prompt) > 64_000 and Path(argv[0]).name == "codex":
+                argv.append("-")
+                return argv, encoded_prompt
             argv.append(prompt)
             return argv, None
         return argv, prompt.encode("utf-8")
@@ -256,6 +276,7 @@ class CLIBridgeProvider(BaseProvider):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                cwd=str(self._neutral_cwd()),
             )
         except OSError as exc:
             raise ProviderError(
@@ -315,6 +336,7 @@ class CLIBridgeProvider(BaseProvider):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=self._build_env(),
+                cwd=str(self._neutral_cwd()),
             )
             stdout_raw, stderr_raw = await asyncio.wait_for(
                 proc.communicate(),

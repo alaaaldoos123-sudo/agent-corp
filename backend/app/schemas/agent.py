@@ -34,6 +34,32 @@ class AgentDefinition(BaseModel):
     allowed_tools: list[str] = Field(default_factory=list)
     system_prompt: str = Field(..., min_length=1)
     source_file: str
+    # Phase 2 persisted runtime binding fields
+    target_pool_name: str = "default"
+    enabled_skills: list[str] = Field(default_factory=list)
+    max_steps: int = 6
+
+
+class AgentBindingUpdate(BaseModel):
+    """Payload to update an employee's runtime pool, model, skills, or step cap."""
+
+    target_pool_name: str | None = Field(default=None, min_length=1, max_length=100)
+    model_override: str | None = Field(default=None, max_length=200)
+    enabled_skills: list[str] | None = None
+    max_steps: int | None = Field(default=None, ge=1, le=15)
+
+
+class AgentBindingRead(BaseModel):
+    """Serialized runtime binding for one virtual employee."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    agent_id: str
+    target_pool_name: str
+    model_override: str | None = None
+    enabled_skills_json: list[str] = Field(default_factory=list)
+    max_steps: int
+    updated_at: datetime
 
 
 class AgentListResponse(BaseModel):
