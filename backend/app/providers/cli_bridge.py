@@ -40,10 +40,14 @@ _AUTH_ERROR_RE = re.compile(
 
 
 def _format_prompt(request: ProviderRequest) -> str:
-    """Flatten normalized chat messages into a clean CLI prompt string."""
+    """Format single- or multi-turn conversation messages cleanly for plain-text CLIs."""
     if len(request.messages) == 1:
         return request.messages[0].content
-    return "\n\n".join(f"[{msg.role.upper()}]\n{msg.content}" for msg in request.messages)
+    sections = [
+        f"### {msg.role.upper()}\n{msg.content}"
+        for msg in request.messages
+    ]
+    return "\n\n".join(sections) + "\n\n### ASSISTANT\n"
 
 
 class CLIBridgeProvider(BaseProvider):
@@ -111,6 +115,11 @@ class CLIBridgeProvider(BaseProvider):
             argv = [part.replace("{prompt}", prompt) for part in argv]
             return argv, None
         if prompt_mode == "arg":
+            encoded_prompt = prompt.encode("utf-8")
+            # Avoid Linux E2BIG when multi-step agent transcripts grow large on `codex exec`.
+            if len(encoded_prompt) > 64_000 and Path(argv[0]).name == "codex":
+                argv.append("-")
+                return argv, encoded_prompt
             argv.append(prompt)
             return argv, None
         return argv, prompt.encode("utf-8")
