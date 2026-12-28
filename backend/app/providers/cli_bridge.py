@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -23,6 +22,7 @@ from app.providers.exceptions import (
     ProviderRateLimitError,
     ProviderTransientError,
 )
+from app.providers.presets import build_isolated_env, resolve_host_binary, strip_ansi
 
 _RATE_LIMIT_RE = re.compile(
     r"(429|rate[_\s-]?limit|too many requests|quota exceeded|resource_exhausted|try again later)",
@@ -33,14 +33,6 @@ _AUTH_ERROR_RE = re.compile(
     r"not logged in|login required|invalid api key|permission denied)",
     re.IGNORECASE,
 )
-
-
-def _resolve_executable(executable: str) -> str | None:
-    """Resolve an executable strictly via absolute/existing path or PATH lookup."""
-    candidate = Path(executable)
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
-    return shutil.which(executable)
 
 
 def _format_prompt(request: ProviderRequest) -> str:
@@ -71,7 +63,12 @@ class CLIBridgeProvider(BaseProvider):
         return self._provider
 
     def _build_env(self) -> dict[str, str]:
-        env = dict(os.environ)
+        profile_dir_raw = self._credentials.get("profile_dir")
+        if isinstance(profile_dir_raw, str) and profile_dir_raw.strip():
+            env = build_isolated_env(Path(profile_dir_raw))
+        else:
+            env = dict(os.environ)
+
         extra_env = self._credentials.get("env")
         if isinstance(extra_env, dict):
             for key, value in extra_env.items():
@@ -88,7 +85,8 @@ class CLIBridgeProvider(BaseProvider):
             )
 
         argv = [str(part) for part in raw_cmd]
-        resolved = _resolve_executable(argv[0])
+        # Resolve against host PATH BEFORE switching HOME to the identity profile dir.
+        resolved = resolve_host_binary(argv[0])
         if resolved is None:
             raise ProviderAuthError(
                 f"CLI executable '{argv[0]}' was not found or is not executable.",
@@ -160,8 +158,8 @@ class CLIBridgeProvider(BaseProvider):
                 provider=self._provider,
             ) from exc
 
-        stdout_text = stdout_raw.decode("utf-8", errors="replace").strip()
-        stderr_text = stderr_raw.decode("utf-8", errors="replace").strip()
+        stdout_text = strip_ansi(stdout_raw.decode("utf-8", errors="replace")).strip()
+        stderr_text = strip_ansi(stderr_raw.decode("utf-8", errors="replace")).strip()
 
         if proc.returncode != 0:
             self._classify_failure(proc.returncode or 1, stderr_text, stdout_text)
@@ -187,7 +185,7 @@ class CLIBridgeProvider(BaseProvider):
             )
 
         executable = str(raw_cmd[0])
-        resolved = _resolve_executable(executable)
+        resolved = resolve_host_binary(executable)
         if resolved is None:
             elapsed = round((time.perf_counter() - start) * 1000, 2)
             return HealthCheckResult(
@@ -235,15 +233,13 @@ class CLIBridgeProvider(BaseProvider):
             )
 
         elapsed = round((time.perf_counter() - start) * 1000, 2)
+        stdout_clean = strip_ansi(stdout_raw.decode("utf-8", errors="replace")).strip()
+        stderr_clean = strip_ansi(stderr_raw.decode("utf-8", errors="replace")).strip()
         if proc.returncode != 0:
-            detail = (
-                stderr_raw.decode("utf-8", errors="replace").strip()
-                or stdout_raw.decode("utf-8", errors="replace").strip()
-                or f"Exited with status {proc.returncode}"
-            )
+            detail = stderr_clean or stdout_clean or f"Exited with status {proc.returncode}"
             return HealthCheckResult(ok=False, latency_ms=elapsed, detail=detail[:250])
 
-        version_line = stdout_raw.decode("utf-8", errors="replace").strip().splitlines()
+        version_line = stdout_clean.splitlines()
         detail = version_line[0][:200] if version_line else f"Executable healthy ({resolved})."
         return HealthCheckResult(ok=True, latency_ms=elapsed, detail=detail)
 
