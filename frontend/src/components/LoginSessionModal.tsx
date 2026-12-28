@@ -17,6 +17,7 @@ interface LoginSessionModalProps {
   cliStatus?: CLIStatusRead;
   onClose: () => void;
   onAuthenticated: () => Promise<void>;
+  onOpenNetworkSettings: () => void;
 }
 
 const SERVICE_TITLES: Record<ServiceName, string> = {
@@ -25,11 +26,43 @@ const SERVICE_TITLES: Record<ServiceName, string> = {
   copilot: "Copilot (copilot)",
 };
 
-function splitCommand(raw: string): string[] {
-  return raw
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
+const SERVICE_STEPS: Record<ServiceName, string[]> = {
+  antigravity: [
+    "Click Start Login to generate your Google OAuth link.",
+    "Click Open Login Link and sign in with your Google account.",
+    "If the browser shows a callback or completes automatically, click Activate Account.",
+  ],
+  codex: [
+    "Click Start Login to request your OpenAI device code.",
+    "Click Copy Code, then click Open Login Link and enter the code.",
+    "Wait a few seconds for auto-activation (or click Activate Account).",
+  ],
+  copilot: [
+    "Click Start Login to request your GitHub device code.",
+    "Click Copy Code, then click Open Login Link and authorize GitHub.",
+    "Wait for auto-activation into copilot-pool.",
+  ],
+};
+
+function formatArgs(args: string[]): string {
+  return args.map((arg) => (/\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(" ");
+}
+
+/** Quote-aware shell argument parser respecting "..." and '...' without breaking spaces. */
+function parseShellArgs(raw: string): string[] {
+  const result: string[] = [];
+  const regex = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(raw)) !== null) {
+    if (match[1] !== undefined) {
+      result.push(match[1].replace(/\\(["\\])/g, "$1"));
+    } else if (match[2] !== undefined) {
+      result.push(match[2]);
+    } else if (match[3] !== undefined) {
+      result.push(match[3]);
+    }
+  }
+  return result;
 }
 
 export default function LoginSessionModal({
@@ -38,17 +71,19 @@ export default function LoginSessionModal({
   cliStatus,
   onClose,
   onAuthenticated,
+  onOpenNetworkSettings,
 }: LoginSessionModalProps) {
-  const [loginCmd, setLoginCmd] = useState(
-    (cliStatus?.default_login_cmd ?? [service]).join(" ")
-  );
-  const [completionCmd, setCompletionCmd] = useState(
-    (cliStatus?.default_run_cmd ?? [service, "-p"]).join(" ")
-  );
+  const defaultLoginArgs = cliStatus?.default_login_cmd ?? [service];
+  const defaultRunArgs = cliStatus?.default_run_cmd ?? [service, "-p"];
+
+  const [loginCmd, setLoginCmd] = useState(formatArgs(defaultLoginArgs));
+  const [completionCmd, setCompletionCmd] = useState(formatArgs(defaultRunArgs));
   const [promptMode, setPromptMode] = useState<"arg" | "stdin">(
     cliStatus?.default_prompt_mode ?? "arg"
   );
+  const [commandsCustomized, setCommandsCustomized] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showOutput, setShowOutput] = useState(true);
 
   const [session, setSession] = useState<LoginSessionRead | null>(null);
   const [starting, setStarting] = useState(false);
@@ -102,16 +137,18 @@ export default function LoginSessionModal({
     setStarting(true);
     notifiedAuthRef.current = false;
     try {
-      const parsedLogin = splitCommand(loginCmd);
-      const parsedCompletion = splitCommand(completionCmd);
-      if (parsedLogin.length === 0) {
+      // NEVER send command overrides unless the user explicitly edited them.
+      const payload = commandsCustomized
+        ? {
+            login_command: parseShellArgs(loginCmd),
+            completion_command: parseShellArgs(completionCmd),
+            prompt_mode: promptMode,
+          }
+        : {};
+      if (commandsCustomized && (!payload.login_command || payload.login_command.length === 0)) {
         throw new Error("Login command cannot be empty.");
       }
-      const created = await startIdentityLogin(identity.id, service, {
-        login_command: parsedLogin,
-        completion_command: parsedCompletion.length > 0 ? parsedCompletion : undefined,
-        prompt_mode: promptMode,
-      });
+      const created = await startIdentityLogin(identity.id, service, payload);
       setSession(created);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start login session.");
@@ -182,6 +219,13 @@ export default function LoginSessionModal({
     }
   };
 
+  const resetToDefaults = () => {
+    setLoginCmd(formatArgs(defaultLoginArgs));
+    setCompletionCmd(formatArgs(defaultRunArgs));
+    setPromptMode(cliStatus?.default_prompt_mode ?? "arg");
+    setCommandsCustomized(false);
+  };
+
   return (
     <div
       role="dialog"
@@ -221,44 +265,38 @@ export default function LoginSessionModal({
 
           {!session ? (
             <div className="space-y-4">
+              <ol className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-300">
+                {SERVICE_STEPS[service].map((step, index) => (
+                  <li key={step} className="flex items-start gap-2.5">
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-500/20 text-[10px] font-bold text-indigo-300">
+                      {index + 1}
+                    </span>
+                    <span className="pt-0.5 leading-relaxed">{step}</span>
+                  </li>
+                ))}
+              </ol>
+
               {cliStatus && !cliStatus.installed && (
                 <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 p-3.5 text-xs text-amber-200">
                   <p className="font-medium">
                     {cliStatus.display_name} was not detected on your WSL PATH.
                   </p>
-                  <p className="mt-1 text-amber-100/80">Install it in WSL with:</p>
                   <code className="mt-1.5 block rounded bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-amber-200">
                     {cliStatus.install_hint}
                   </code>
                 </div>
               )}
 
-              <p className="text-sm text-slate-300">
-                AgentCorp will launch the login CLI inside an isolated PTY for{" "}
-                <strong className="text-white">{identity.label}</strong> with{" "}
-                <code className="rounded bg-slate-950 px-1.5 py-0.5 text-xs text-indigo-300">
-                  BROWSER=echo
-                </code>{" "}
-                so OAuth links and device codes appear right here.
-              </p>
-
-              <div className="rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 text-xs">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                  Command to execute
-                </p>
-                <code className="mt-1 block break-all font-mono text-indigo-200">
-                  {loginCmd.trim() || service}
-                </code>
-              </div>
-
               <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3">
                 <button
                   type="button"
                   onClick={() => setShowAdvanced((prev) => !prev)}
-                  className="flex w-full items-center justify-between text-xs font-medium text-slate-300 hover:text-white"
+                  className="flex w-full items-center justify-between text-xs font-medium text-slate-400 hover:text-white"
                 >
-                  <span>Advanced CLI Commands</span>
-                  <span className="text-slate-500">{showAdvanced ? "Hide" : "Edit"}</span>
+                  <span>
+                    Advanced CLI Commands{commandsCustomized ? " (customized)" : " (default)"}
+                  </span>
+                  <span>{showAdvanced ? "Hide" : "Customize"}</span>
                 </button>
                 {showAdvanced && (
                   <div className="mt-3 space-y-3 border-t border-slate-800 pt-3">
@@ -267,7 +305,10 @@ export default function LoginSessionModal({
                       <input
                         type="text"
                         value={loginCmd}
-                        onChange={(e) => setLoginCmd(e.target.value)}
+                        onChange={(e) => {
+                          setLoginCmd(e.target.value);
+                          setCommandsCustomized(true);
+                        }}
                         className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white focus:border-indigo-500 focus:outline-none"
                       />
                     </label>
@@ -276,21 +317,35 @@ export default function LoginSessionModal({
                       <input
                         type="text"
                         value={completionCmd}
-                        onChange={(e) => setCompletionCmd(e.target.value)}
+                        onChange={(e) => {
+                          setCompletionCmd(e.target.value);
+                          setCommandsCustomized(true);
+                        }}
                         className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white focus:border-indigo-500 focus:outline-none"
                       />
                     </label>
-                    <label className="block space-y-1 text-xs">
-                      <span className="text-slate-400">Prompt Mode</span>
+                    <div className="flex items-center justify-between gap-2">
                       <select
                         value={promptMode}
-                        onChange={(e) => setPromptMode(e.target.value as "arg" | "stdin")}
-                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-indigo-500 focus:outline-none"
+                        onChange={(e) => {
+                          setPromptMode(e.target.value as "arg" | "stdin");
+                          setCommandsCustomized(true);
+                        }}
+                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white focus:border-indigo-500 focus:outline-none"
                       >
                         <option value="arg">arg (append prompt to argv)</option>
-                        <option value="stdin">stdin (pipe prompt to stdin)</option>
+                        <option value="stdin">stdin (pipe prompt)</option>
                       </select>
-                    </label>
+                      {commandsCustomized && (
+                        <button
+                          type="button"
+                          onClick={resetToDefaults}
+                          className="text-xs text-indigo-300 hover:text-indigo-200"
+                        >
+                          Reset to defaults
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -309,7 +364,7 @@ export default function LoginSessionModal({
                   onClick={() => void handleStart()}
                   className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
                 >
-                  {starting ? "Starting PTY…" : "Start Interactive Login"}
+                  {starting ? "Starting Login…" : "Start Login"}
                 </button>
               </div>
             </div>
@@ -332,8 +387,8 @@ export default function LoginSessionModal({
                     {session.status}
                   </strong>
                 </span>
-                <code className="text-[11px] text-slate-500">
-                  {session.login_command.join(" ")}
+                <code className="max-w-sm truncate text-[11px] text-slate-500">
+                  {formatArgs(session.login_command)}
                 </code>
               </div>
 
@@ -341,7 +396,7 @@ export default function LoginSessionModal({
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-500/40 bg-indigo-500/10 p-4">
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold text-indigo-200">
-                      Login URL Detected
+                      Step 1 — Open Login Page
                     </p>
                     <p className="mt-0.5 truncate font-mono text-[11px] text-indigo-100/80">
                       {session.auth_url}
@@ -361,7 +416,9 @@ export default function LoginSessionModal({
               {session.device_code && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
                   <div>
-                    <p className="text-xs font-medium text-emerald-200">Device Code</p>
+                    <p className="text-xs font-medium text-emerald-200">
+                      Step 2 — Enter This Code
+                    </p>
                     <p className="mt-1 font-mono text-2xl font-bold tracking-widest text-white">
                       {session.device_code}
                     </p>
@@ -378,7 +435,7 @@ export default function LoginSessionModal({
 
               {session.status === "authenticated" && (
                 <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/40 p-3.5 text-xs text-emerald-200">
-                  Connected and activated! Account linked to{" "}
+                  Connected and activated! Added to{" "}
                   <code className="text-white">
                     {cliStatus?.default_pool ?? `${service}-pool`}
                   </code>{" "}
@@ -386,25 +443,27 @@ export default function LoginSessionModal({
                 </div>
               )}
 
-              {session.status === "failed" && session.error_message && (
-                <div className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-3.5 text-xs text-rose-200">
-                  {session.error_message}
+              {session.status === "failed" && (
+                <div className="space-y-2 rounded-xl border border-rose-500/40 bg-rose-950/40 p-3.5 text-xs text-rose-100">
+                  {session.friendly_error ? (
+                    <>
+                      <p className="font-semibold text-rose-200">Why this failed</p>
+                      <p>{session.friendly_error}</p>
+                      {session.friendly_error.toLowerCase().includes("proxy") && (
+                        <button
+                          type="button"
+                          onClick={onOpenNetworkSettings}
+                          className="mt-1 rounded-lg bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-200 ring-1 ring-inset ring-amber-500/40 hover:bg-amber-500/30"
+                        >
+                          Open Network Settings
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <p>{session.error_message ?? "Login failed."}</p>
+                  )}
                 </div>
               )}
-
-              <div>
-                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                  Live CLI Output
-                </p>
-                <pre
-                  ref={outputRef}
-                  className="max-h-56 min-h-[120px] overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-300"
-                >
-                  {session.output_lines.length > 0
-                    ? session.output_lines.join("\n")
-                    : "Waiting for CLI output…"}
-                </pre>
-              </div>
 
               {!isTerminalState && (
                 <form
@@ -415,7 +474,7 @@ export default function LoginSessionModal({
                     type="text"
                     value={inputText}
                     onChange={(e) => setInputText(e.target.value)}
-                    placeholder="Paste verification code / send input to CLI…"
+                    placeholder="Optional: paste verification code or reply…"
                     className="min-w-[200px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
                   />
                   <button
@@ -435,6 +494,27 @@ export default function LoginSessionModal({
                   </button>
                 </form>
               )}
+
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70">
+                <button
+                  type="button"
+                  onClick={() => setShowOutput((prev) => !prev)}
+                  className="flex w-full items-center justify-between px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-300"
+                >
+                  <span>Live CLI Output ({session.output_lines.length} lines)</span>
+                  <span>{showOutput ? "Hide" : "Show"}</span>
+                </button>
+                {showOutput && (
+                  <pre
+                    ref={outputRef}
+                    className="max-h-48 min-h-[100px] overflow-y-auto whitespace-pre-wrap border-t border-slate-800 p-3 font-mono text-[11px] leading-relaxed text-slate-300"
+                  >
+                    {session.output_lines.length > 0
+                      ? session.output_lines.join("\n")
+                      : "Waiting for CLI output…"}
+                  </pre>
+                )}
+              </div>
 
               <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-800 pt-4">
                 {!isTerminalState ? (

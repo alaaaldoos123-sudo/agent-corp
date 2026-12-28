@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import AccountsPoolsTab from "./components/AccountsPoolsTab";
-import RoutingPlaygroundTab from "./components/RoutingPlaygroundTab";
+import ConnectionsTab from "./components/ConnectionsTab";
+import NetworkStatusMenu from "./components/NetworkStatusMenu";
+import TestVerifyTab from "./components/TestVerifyTab";
 import {
   type AccountIdentityRead,
   type AccountPoolRead,
@@ -8,42 +9,25 @@ import {
   type AgentDefinition,
   type CLIStatusRead,
   type HealthResponse,
+  type NetworkStatusResponse,
   type SkillDefinition,
   fetchAccounts,
   fetchAgents,
   fetchCLIStatus,
   fetchHealth,
   fetchIdentities,
+  fetchNetworkStatus,
   fetchPools,
   fetchSkills,
 } from "./lib/api";
 
-type ActiveTab = "overview" | "accounts" | "playground";
-
-const OPERATING_MODES = [
-  {
-    id: "mode-1",
-    title: "Single Account · Parallel Agents",
-    description:
-      "One provider account drives multiple specialized personas concurrently through an async rate-limited queue.",
-  },
-  {
-    id: "mode-2",
-    title: "Multi-Account · Single Provider",
-    description:
-      "Pool multiple accounts from the same provider to unlock true parallelism with automatic cooldown failover.",
-  },
-  {
-    id: "mode-3",
-    title: "Multi-Account · Multi-Provider",
-    description:
-      "Route roles like Planner, UI Designer, and Security Auditor to dedicated pools backed by any provider.",
-  },
-] as const;
+type ActiveTab = "connections" | "test" | "blueprint";
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
+  const [activeTab, setActiveTab] = useState<ActiveTab>("connections");
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [networkStatus, setNetworkStatus] = useState<NetworkStatusResponse | null>(null);
+  const [networkMenuOpen, setNetworkMenuOpen] = useState(false);
   const [agents, setAgents] = useState<AgentDefinition[]>([]);
   const [skills, setSkills] = useState<SkillDefinition[]>([]);
   const [accounts, setAccounts] = useState<AccountRead[]>([]);
@@ -54,6 +38,15 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
   const [expandedSkill, setExpandedSkill] = useState<string | null>(null);
+
+  const loadNetwork = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const net = await fetchNetworkStatus(signal);
+      setNetworkStatus(net);
+    } catch {
+      // keep existing status if transient
+    }
+  }, []);
 
   const loadSnapshot = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -94,41 +87,46 @@ export default function App() {
   useEffect(() => {
     const controller = new AbortController();
     void loadSnapshot(controller.signal);
+    void loadNetwork(controller.signal);
     return () => controller.abort();
-  }, [loadSnapshot]);
+  }, [loadSnapshot, loadNetwork]);
 
   const isHealthy = health?.status === "ok" && health.database === "connected";
+  const activeAccountsCount = accounts.filter((a) => a.status === "active").length;
 
   const tabs: Array<{ id: ActiveTab; label: string }> = [
-    { id: "overview", label: "Overview (Agents & Skills)" },
-    { id: "accounts", label: `Accounts & Pools (${accounts.length}/${pools.length})` },
-    { id: "playground", label: "Routing Playground" },
+    { id: "connections", label: `Connections (${activeAccountsCount})` },
+    { id: "test", label: "Test & Verify" },
+    { id: "blueprint", label: "Company Blueprint" },
   ];
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="sticky top-0 z-10 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur">
+      <header className="sticky top-0 z-20 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 py-4">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-500/20 text-sm font-bold text-indigo-300 ring-1 ring-inset ring-indigo-500/40">
               AC
             </div>
             <div>
-              <div className="flex items-center gap-2.5">
-                <h1 className="text-lg font-semibold tracking-tight text-white">
-                  AgentCorp
-                </h1>
-                <span className="rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-xs font-medium text-indigo-200 ring-1 ring-inset ring-indigo-500/30">
-                  Phase 1.5 · Identities &amp; Vault
-                </span>
-              </div>
+              <h1 className="text-lg font-semibold tracking-tight text-white">
+                AgentCorp
+              </h1>
               <p className="text-xs text-slate-400">
-                Virtual AI Software Company &amp; Multi-Account Orchestrator
+                Virtual AI Software Company · Local-First Orchestrator
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <NetworkStatusMenu
+              status={networkStatus}
+              isOpen={networkMenuOpen}
+              onToggle={setNetworkMenuOpen}
+              onRefresh={() => loadNetwork()}
+              onUpdated={(next) => setNetworkStatus(next)}
+            />
+
             <div
               className={`flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium ring-1 ring-inset ${
                 loading
@@ -150,17 +148,20 @@ export default function App() {
                 }`}
               />
               {loading
-                ? "Checking backend…"
+                ? "Connecting…"
                 : isHealthy
-                  ? `API Online · ${health.accounts_count} Accounts · ${health.pools_count} Pools · ${health.agents_count} Agents`
+                  ? `Backend Online · ${activeAccountsCount} Active`
                   : "Backend Offline"}
             </div>
 
             <button
               type="button"
-              onClick={() => void loadSnapshot()}
+              onClick={() => {
+                void loadSnapshot();
+                void loadNetwork();
+              }}
               disabled={loading}
-              className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 ring-1 ring-inset ring-slate-700 transition hover:bg-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 ring-1 ring-inset ring-slate-700 transition hover:bg-slate-700 disabled:opacity-50"
             >
               Refresh
             </button>
@@ -168,7 +169,7 @@ export default function App() {
         </div>
 
         <nav
-          aria-label="Primary sections"
+          aria-label="Primary navigation"
           className="mx-auto flex max-w-7xl gap-1 overflow-x-auto px-6 pb-2"
         >
           {tabs.map((tab) => {
@@ -197,22 +198,17 @@ export default function App() {
             role="alert"
             className="rounded-2xl border border-rose-500/30 bg-rose-950/30 p-5 text-sm text-rose-100"
           >
-            <h2 className="font-semibold text-rose-200">
-              Backend connection unavailable
-            </h2>
+            <h2 className="font-semibold text-rose-200">Backend unavailable</h2>
             <p className="mt-1 text-rose-200/80">{error}</p>
-            <p className="mt-3 text-xs text-slate-300">
-              Start the FastAPI server inside WSL with:
-            </p>
-            <pre className="mt-1.5 overflow-x-auto rounded-lg bg-slate-950/80 px-3 py-2 font-mono text-xs text-indigo-300 ring-1 ring-inset ring-slate-800">
+            <pre className="mt-3 overflow-x-auto rounded-lg bg-slate-950/80 px-3 py-2 font-mono text-xs text-indigo-300 ring-1 ring-inset ring-slate-800">
               cd backend &amp;&amp; .venv/bin/uvicorn app.main:app --reload --host
               127.0.0.1 --port 8000
             </pre>
           </section>
         )}
 
-        {activeTab === "accounts" ? (
-          <AccountsPoolsTab
+        {activeTab === "connections" ? (
+          <ConnectionsTab
             accounts={accounts}
             pools={pools}
             identities={identities}
@@ -220,45 +216,18 @@ export default function App() {
             onChanged={async () => {
               await loadSnapshot();
             }}
+            onOpenNetworkSettings={() => setNetworkMenuOpen(true)}
           />
-        ) : activeTab === "playground" ? (
-          <RoutingPlaygroundTab
+        ) : activeTab === "test" ? (
+          <TestVerifyTab
             pools={pools}
+            accounts={accounts}
             onAfterRun={async () => {
               await loadSnapshot();
             }}
           />
         ) : (
-          <>
-            <section aria-labelledby="modes-heading" className="space-y-4">
-              <div>
-                <h2
-                  id="modes-heading"
-                  className="text-sm font-semibold uppercase tracking-wider text-slate-400"
-                >
-                  Supported Operating Modes
-                </h2>
-                <p className="mt-1 text-sm text-slate-400">
-                  Agent personas bind to logical pools rather than hardcoded accounts,
-                  keeping all three modes zero-code-change.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                {OPERATING_MODES.map((mode) => (
-                  <article
-                    key={mode.id}
-                    className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-5"
-                  >
-                    <h3 className="text-sm font-semibold text-white">{mode.title}</h3>
-                    <p className="mt-2 text-sm leading-relaxed text-slate-400">
-                      {mode.description}
-                    </p>
-                  </article>
-                ))}
-              </div>
-            </section>
-
+          <div className="space-y-10">
             <section aria-labelledby="agents-heading" className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
@@ -266,219 +235,136 @@ export default function App() {
                     Virtual Employees
                   </h2>
                   <p className="text-sm text-slate-400">
-                    Loaded declaratively from{" "}
-                    <code className="text-slate-300">/agents/*.yaml</code> and synced
-                    safely into SQLite on startup.
+                    Declarative roles loaded from{" "}
+                    <code className="text-slate-300">/agents/*.yaml</code> — each routes
+                    to its preferred pool automatically.
                   </p>
                 </div>
                 <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-800">
-                  {agents.length} loaded
+                  {agents.length} employees
                 </span>
               </div>
 
-              {loading ? (
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                  {[1, 2, 3].map((idx) => (
-                    <div
-                      key={idx}
-                      className="h-56 animate-pulse rounded-2xl border border-slate-800/60 bg-slate-900/40"
-                    />
-                  ))}
-                </div>
-              ) : agents.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
-                  No agents loaded yet.
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                  {agents.map((agent) => {
-                    const isExpanded = expandedAgent === agent.slug;
-                    return (
-                      <article
-                        key={agent.slug}
-                        className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5 transition hover:border-slate-700"
-                      >
-                        <div className="space-y-4">
-                          <div className="flex items-start justify-between gap-3">
-                            <div>
-                              <h3 className="text-base font-semibold text-white">
-                                {agent.name}
-                              </h3>
-                              <p className="text-sm text-indigo-300">
-                                {agent.role_title}
-                              </p>
-                              <p className="mt-0.5 text-xs text-slate-400">
-                                {agent.department}
-                              </p>
-                            </div>
-                            <span className="shrink-0 rounded-full bg-indigo-500/15 px-2.5 py-1 text-xs font-medium text-indigo-200 ring-1 ring-inset ring-indigo-500/30">
-                              pool: {agent.preferred_pool}
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                {agents.map((agent) => {
+                  const isExpanded = expandedAgent === agent.slug;
+                  return (
+                    <article
+                      key={agent.slug}
+                      className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <h3 className="text-base font-semibold text-white">
+                              {agent.name}
+                            </h3>
+                            <p className="text-sm text-indigo-300">{agent.role_title}</p>
+                            <p className="text-xs text-slate-400">{agent.department}</p>
+                          </div>
+                          <span className="shrink-0 rounded-full bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 ring-1 ring-inset ring-indigo-500/30">
+                            {agent.preferred_pool}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {agent.skills.map((skillSlug) => (
+                            <span
+                              key={skillSlug}
+                              className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300 ring-1 ring-inset ring-emerald-500/20"
+                            >
+                              {skillSlug}
                             </span>
-                          </div>
-
-                          <div className="space-y-2">
-                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                              Linked Skills
-                            </p>
-                            <div className="flex flex-wrap gap-1.5">
-                              {agent.skills.map((skillSlug) => (
-                                <span
-                                  key={skillSlug}
-                                  className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-xs text-emerald-300 ring-1 ring-inset ring-emerald-500/20"
-                                >
-                                  {skillSlug}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="space-y-2">
-                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                              Allowed Tools
-                            </p>
-                            <div className="flex flex-wrap gap-1.5">
-                              {agent.allowed_tools.map((tool) => (
-                                <code
-                                  key={tool}
-                                  className="rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 ring-1 ring-inset ring-slate-800"
-                                >
-                                  {tool}
-                                </code>
-                              ))}
-                            </div>
-                          </div>
-
-                          {isExpanded && (
-                            <div className="rounded-xl bg-slate-950 p-3 text-xs leading-relaxed text-slate-300 ring-1 ring-inset ring-slate-800">
-                              <pre className="whitespace-pre-wrap font-sans">
-                                {agent.system_prompt}
-                              </pre>
-                            </div>
-                          )}
+                          ))}
                         </div>
-
-                        <div className="mt-5 flex items-center justify-between border-t border-slate-800/80 pt-3">
-                          <code className="text-[11px] text-slate-500">
-                            {agent.source_file}
-                          </code>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedAgent(isExpanded ? null : agent.slug)
-                            }
-                            aria-expanded={isExpanded}
-                            className="text-xs font-medium text-indigo-300 transition hover:text-indigo-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
-                          >
-                            {isExpanded ? "Hide Prompt" : "View Prompt"}
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
+                        {isExpanded && (
+                          <pre className="whitespace-pre-wrap rounded-xl bg-slate-950 p-3 font-sans text-xs leading-relaxed text-slate-300 ring-1 ring-inset ring-slate-800">
+                            {agent.system_prompt}
+                          </pre>
+                        )}
+                      </div>
+                      <div className="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-3">
+                        <code className="text-[11px] text-slate-500">
+                          {agent.source_file}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedAgent(isExpanded ? null : agent.slug)
+                          }
+                          className="text-xs font-medium text-indigo-300 hover:text-indigo-200"
+                        >
+                          {isExpanded ? "Hide Prompt" : "View Prompt"}
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
             </section>
 
             <section aria-labelledby="skills-heading" className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
                   <h2 id="skills-heading" className="text-lg font-semibold text-white">
-                    Domain Skills
+                    Engineering Skills
                   </h2>
                   <p className="text-sm text-slate-400">
-                    Reusable Markdown checklists parsed from{" "}
-                    <code className="text-slate-300">/skills/*.md</code> with YAML
-                    frontmatter.
+                    Reusable checklists loaded from{" "}
+                    <code className="text-slate-300">/skills/*.md</code>.
                   </p>
                 </div>
                 <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-medium text-slate-300 ring-1 ring-inset ring-slate-800">
-                  {skills.length} loaded
+                  {skills.length} skills
                 </span>
               </div>
 
-              {loading ? (
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                  {[1, 2, 3].map((idx) => (
-                    <div
-                      key={idx}
-                      className="h-44 animate-pulse rounded-2xl border border-slate-800/60 bg-slate-900/40"
-                    />
-                  ))}
-                </div>
-              ) : skills.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
-                  No skills loaded yet.
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                  {skills.map((skill) => {
-                    const isExpanded = expandedSkill === skill.slug;
-                    return (
-                      <article
-                        key={skill.slug}
-                        className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
-                      >
-                        <div className="space-y-3">
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <h3 className="text-base font-semibold text-white">
-                                {skill.name}
-                              </h3>
-                              <code className="text-xs text-slate-500">
-                                {skill.slug}
-                              </code>
-                            </div>
-                            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
-                              v{skill.version}
-                            </span>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                {skills.map((skill) => {
+                  const isExpanded = expandedSkill === skill.slug;
+                  return (
+                    <article
+                      key={skill.slug}
+                      className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <h3 className="text-base font-semibold text-white">
+                              {skill.name}
+                            </h3>
+                            <code className="text-xs text-slate-500">{skill.slug}</code>
                           </div>
-
-                          <p className="text-sm leading-relaxed text-slate-400">
-                            {skill.description}
-                          </p>
-
-                          <div className="flex flex-wrap gap-1.5">
-                            {skill.tags.map((tag) => (
-                              <span
-                                key={tag}
-                                className="rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 ring-1 ring-inset ring-slate-800"
-                              >
-                                #{tag}
-                              </span>
-                            ))}
-                          </div>
-
-                          {isExpanded && (
-                            <div className="max-h-72 overflow-y-auto rounded-xl bg-slate-950 p-3 text-xs leading-relaxed text-slate-300 ring-1 ring-inset ring-slate-800">
-                              <pre className="whitespace-pre-wrap font-mono text-[11px]">
-                                {skill.content}
-                              </pre>
-                            </div>
-                          )}
+                          <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+                            v{skill.version}
+                          </span>
                         </div>
-
-                        <div className="mt-5 flex items-center justify-between border-t border-slate-800/80 pt-3">
-                          <code className="text-[11px] text-slate-500">
-                            {skill.source_file}
-                          </code>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedSkill(isExpanded ? null : skill.slug)
-                            }
-                            aria-expanded={isExpanded}
-                            className="text-xs font-medium text-indigo-300 transition hover:text-indigo-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
-                          >
-                            {isExpanded ? "Hide Checklist" : "View Checklist"}
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              )}
+                        <p className="text-sm text-slate-400">{skill.description}</p>
+                        {isExpanded && (
+                          <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap rounded-xl bg-slate-950 p-3 font-mono text-[11px] text-slate-300 ring-1 ring-inset ring-slate-800">
+                            {skill.content}
+                          </pre>
+                        )}
+                      </div>
+                      <div className="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-3">
+                        <code className="text-[11px] text-slate-500">
+                          {skill.source_file}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedSkill(isExpanded ? null : skill.slug)
+                          }
+                          className="text-xs font-medium text-indigo-300 hover:text-indigo-200"
+                        >
+                          {isExpanded ? "Hide Checklist" : "View Checklist"}
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
             </section>
-          </>
+          </div>
         )}
       </main>
     </div>

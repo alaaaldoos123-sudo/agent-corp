@@ -74,6 +74,41 @@ export interface ConnectServicePayload {
   prompt_mode?: "arg" | "stdin";
 }
 
+export type NetworkMode = "direct" | "system_env" | "custom";
+
+export interface NetworkConfig {
+  mode: NetworkMode;
+  custom_proxy_url: string | null;
+}
+
+export interface NetworkStatusResponse {
+  config: NetworkConfig;
+  windows_host_ip: string | null;
+  detected_env_proxy: string | null;
+  env_proxy_is_localhost: boolean;
+  suggested_windows_proxy: string | null;
+  direct_google_ok: boolean;
+  direct_github_ok: boolean;
+  active_mode_ok: boolean;
+  warning: string | null;
+}
+
+export interface DiscoverModelsPayload {
+  provider: ProviderType;
+  base_url?: string | null;
+  api_key?: string | null;
+  probe_windows_host?: boolean;
+}
+
+export interface DiscoverModelsResponse {
+  ok: boolean;
+  resolved_base_url: string;
+  models: string[];
+  latency_ms: number;
+  used_windows_host_fallback: boolean;
+  error: string | null;
+}
+
 export interface LoginSessionRead {
   session_id: string;
   identity_id: string;
@@ -88,6 +123,7 @@ export interface LoginSessionRead {
   prompt_mode: "arg" | "stdin";
   created_account_id: string | null;
   error_message: string | null;
+  friendly_error: string | null;
   exit_code: number | null;
   started_at: string;
   finished_at: string | null;
@@ -145,6 +181,7 @@ export interface AccountRead {
   provider: ProviderType;
   auth_type: AuthType;
   base_url: string | null;
+  default_model: string | null;
   status: AccountStatus;
   cooldown_until: string | null;
   max_concurrency: number;
@@ -163,6 +200,7 @@ export interface AccountCreatePayload {
   auth_type: AuthType;
   pool_names: string[];
   base_url?: string | null;
+  default_model?: string | null;
   max_concurrency: number;
   credentials?: Record<string, unknown> | null;
 }
@@ -223,6 +261,7 @@ export interface TokenUsage {
 
 export interface GatewayCompletePayload {
   pool_name: string;
+  account_id?: string | null;
   messages: Array<{ role: "system" | "user" | "assistant" | "tool"; content: string }>;
   model_override?: string | null;
   temperature?: number | null;
@@ -424,5 +463,28 @@ export function confirmLoginSession(sessionId: string): Promise<LoginSessionRead
 export function cancelLoginSession(sessionId: string): Promise<LoginSessionRead> {
   return fetchJson<LoginSessionRead>(`/identities/login-sessions/${sessionId}/cancel`, {
     method: "POST",
+  });
+}
+
+export function fetchNetworkStatus(signal?: AbortSignal): Promise<NetworkStatusResponse> {
+  return fetchJson<NetworkStatusResponse>("/network/status", { signal });
+}
+
+export function updateNetworkSettings(payload: {
+  mode: NetworkMode;
+  custom_proxy_url?: string | null;
+}): Promise<NetworkStatusResponse> {
+  return fetchJson<NetworkStatusResponse>("/network/settings", {
+    method: "PATCH",
+    body: payload,
+  });
+}
+
+export function discoverModels(
+  payload: DiscoverModelsPayload
+): Promise<DiscoverModelsResponse> {
+  return fetchJson<DiscoverModelsResponse>("/accounts/discover-models", {
+    method: "POST",
+    body: payload,
   });
 }
