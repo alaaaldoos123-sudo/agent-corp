@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     app_name: str = "AgentCorp"
     app_env: str = "development"
-    app_version: str = "0.2.0"
+    app_version: str = "0.2.5"
     host: str = "127.0.0.1"
     port: int = 8000
 
@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     agentcorp_master_key: str | None = None
     encryption_key: str | None = None  # Legacy fallback if AGENTCORP_MASTER_KEY is unset
     master_key_file: Path = REPO_ROOT / "data" / ".agentcorp.key"
+    profiles_dir: Path = REPO_ROOT / "data" / "profiles"
 
     # Smart Pool Router runtime defaults
     default_cooldown_seconds: int = 60

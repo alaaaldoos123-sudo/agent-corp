@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Request
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -79,9 +79,25 @@ def build_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessio
 
 
 async def init_db(engine: AsyncEngine) -> None:
-    """Create database tables if they do not yet exist (Phase 0 bootstrap)."""
+    """Create database tables and apply idempotent SQLite column upgrades."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "sqlite":
+            result = await conn.execute(text("PRAGMA table_info(accounts);"))
+            columns = {row[1] for row in result.fetchall()}
+            if "identity_id" not in columns:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE accounts ADD COLUMN identity_id VARCHAR(36) "
+                        "REFERENCES account_identities(id) ON DELETE SET NULL;"
+                    )
+                )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_accounts_identity_id "
+                    "ON accounts (identity_id);"
+                )
+            )
 
 
 async def get_db_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
