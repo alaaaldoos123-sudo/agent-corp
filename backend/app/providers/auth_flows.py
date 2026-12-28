@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
+from app.core.network import NetworkConfig, NetworkManager
 from app.core.security import CredentialEncryptor
 from app.db.models import (
     Account,
@@ -57,14 +58,71 @@ LoginSessionStatus = Literal[
 _AUTH_URL_RE = re.compile(r"https://[^\s\"'<>)\]]+")
 # Match alphanumeric device codes like ABCD-1234 or WDJB-MJHT, avoiding pure numeric dates.
 _DEVICE_CODE_RE = re.compile(r"\b(?=[A-Z0-9-]*[A-Z])([A-Z0-9]{4}-[A-Z0-9]{4,5})\b")
-_TRAILING_URL_PUNCT = ".,;:!?'\")"
+_TRAILING_URL_PUNCT = ".,;:!?'\")]}>"
+
+_PRIORITY_AUTH_HOSTS = (
+    "accounts.google.com",
+    "github.com/login/device",
+    "auth.openai.com",
+    "chatgpt.com/codex/device",
+    "chatgpt.com/auth",
+    "login.microsoftonline.com",
+)
+_PRIORITY_AUTH_PATHS = ("/oauth", "/device", "/login", "/authorize")
+_DOCS_IGNORE_MARKERS = ("docs.github.com", "developers.openai.com", "/docs/", "/help/")
 
 
-def _extract_auth_url(text: str) -> str | None:
+def _url_priority(url: str) -> int:
+    lower = url.lower()
+    if any(host in lower for host in _PRIORITY_AUTH_HOSTS):
+        return 3
+    if any(marker in lower for marker in _DOCS_IGNORE_MARKERS):
+        return 0
+    if any(token in lower for token in _PRIORITY_AUTH_PATHS):
+        return 2
+    return 1
+
+
+def _extract_auth_url(text: str) -> tuple[str, int] | None:
+    """Return the highest-priority `(clean_url, priority)` login/device URL from text."""
+    best: tuple[str, int] | None = None
     for match in _AUTH_URL_RE.finditer(text):
         url = match.group(0).rstrip(_TRAILING_URL_PUNCT)
-        if url:
-            return url
+        if not url:
+            continue
+        score = _url_priority(url)
+        if score == 0:
+            # Skip documentation / help URLs so users never hit broken docs/login links.
+            continue
+        if best is None or score > best[1] or (score == best[1] and len(url) > len(best[0])):
+            best = (url, score)
+    return best
+
+
+def diagnose_friendly_error(text: str) -> str | None:
+    """Convert raw CLI/network failure stderr into a clear actionable user message."""
+    lower = text.lower()
+    if "proxyconnect" in lower or ("127.0.0.1:10808" in lower) or (
+        "proxy" in lower and "connection refused" in lower
+    ):
+        return (
+            "Connection blocked by a dead localhost proxy (e.g., 127.0.0.1:10808 inside WSL). "
+            "Open Network settings in the top bar and switch to 'Direct' or 'Use Windows Proxy'."
+        )
+    if "connection refused" in lower:
+        return (
+            "Network connection was refused. Check your Network Mode in the top bar "
+            "or confirm the target service is running."
+        )
+    if "no such host" in lower or "temporary failure in name resolution" in lower:
+        return "DNS lookup failed inside WSL. Check internet access or switch Network Mode."
+    if "unexpected argument" in lower:
+        return (
+            "The CLI rejected its arguments. Reset Advanced CLI Commands to defaults "
+            "or quote arguments containing spaces."
+        )
+    if "timed out" in lower or "timeout" in lower:
+        return "The login attempt timed out. Verify network access and try again."
     return None
 
 
@@ -91,10 +149,12 @@ class LoginSessionState:
     prompt_mode: Literal["arg", "stdin"]
     status: LoginSessionStatus = "starting"
     auth_url: str | None = None
+    auth_url_priority: int = 0
     device_code: str | None = None
     output_lines: deque[str] = field(default_factory=lambda: deque(maxlen=200))
     partial_line: str = ""
     error_message: str | None = None
+    friendly_error: str | None = None
     created_account_id: str | None = None
     exit_code: int | None = None
     started_at: datetime = field(default_factory=utc_now)
@@ -135,12 +195,20 @@ class LoginSessionState:
         self.partial_line = ""
 
     def _scan_tokens(self, text: str) -> None:
-        url = _extract_auth_url(text)
-        if url and (
-            self.auth_url is None
-            or (url.startswith(self.auth_url) and len(url) > len(self.auth_url))
-        ):
-            self.auth_url = url
+        found = _extract_auth_url(text)
+        if found is not None:
+            url, score = found
+            if (
+                self.auth_url is None
+                or score > self.auth_url_priority
+                or (
+                    score == self.auth_url_priority
+                    and url.startswith(self.auth_url)
+                    and len(url) > len(self.auth_url)
+                )
+            ):
+                self.auth_url = url
+                self.auth_url_priority = score
         if self.device_code is None:
             code = _extract_device_code(text)
             if code:
@@ -164,6 +232,7 @@ class LoginSessionState:
             "prompt_mode": self.prompt_mode,
             "created_account_id": self.created_account_id,
             "error_message": self.error_message,
+            "friendly_error": self.friendly_error,
             "exit_code": self.exit_code,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -179,10 +248,12 @@ class LoginSessionManager:
         session_factory: async_sessionmaker[AsyncSession],
         encryptor: CredentialEncryptor,
         pool_router: SmartPoolRouter,
+        network_manager: NetworkManager | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._encryptor = encryptor
         self._pool_router = pool_router
+        self._network_manager = network_manager
         self._sessions: dict[str, LoginSessionState] = {}
 
     def get_session(self, session_id: str) -> LoginSessionState | None:
@@ -233,7 +304,12 @@ class LoginSessionManager:
                 f"Install hint: {preset.install_hint}"
             )
         exec_argv = [resolved_binary, *raw_login_cmd[1:]]
-        isolated_env = build_isolated_env(profile_dir)
+        net_cfg = (
+            self._network_manager.get_config()
+            if self._network_manager is not None
+            else NetworkConfig(mode="direct")
+        )
+        isolated_env = build_isolated_env(profile_dir, network_config=net_cfg)
 
         master_fd, slave_fd = pty.openpty()
         # Use a wide PTY so long Google/OpenAI OAuth URLs never hard-wrap mid-URL.
@@ -380,12 +456,14 @@ class LoginSessionManager:
             else:
                 state.status = "failed"
                 state.finished_at = utc_now()
-                last_lines = list(state.output_lines)[-3:]
+                last_lines = list(state.output_lines)[-4:]
+                joined = " | ".join(last_lines)
                 state.error_message = (
-                    " | ".join(last_lines)
-                    if last_lines
+                    joined
+                    if joined
                     else f"Login CLI exited with status {returncode}."
                 )
+                state.friendly_error = diagnose_friendly_error("\n".join(state.output_lines))
 
     async def send_input(
         self,

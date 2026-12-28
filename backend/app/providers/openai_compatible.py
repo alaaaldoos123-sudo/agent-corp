@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from app.core.network import NetworkConfig, get_httpx_client_kwargs
 from app.providers.base import (
     BaseProvider,
     HealthCheckResult,
@@ -65,6 +66,7 @@ class OpenAICompatibleProvider(BaseProvider):
         default_model: str = DEFAULT_OPENAI_MODEL,
         timeout: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        network_config: NetworkConfig | None = None,
     ) -> None:
         self._provider = provider
         self._account_id = account_id
@@ -73,6 +75,15 @@ class OpenAICompatibleProvider(BaseProvider):
         self._default_model = str(self._credentials.get("default_model") or default_model)
         self._timeout = float(self._credentials.get("timeout_seconds") or timeout)
         self._transport = transport
+        self._network_config = network_config or NetworkConfig(mode="direct")
+
+    def _client_kwargs(self, timeout: float) -> dict[str, Any]:
+        kwargs = get_httpx_client_kwargs(self._network_config)
+        kwargs["timeout"] = timeout
+        if self._transport is not None:
+            kwargs.pop("proxy", None)
+            kwargs["transport"] = self._transport
+        return kwargs
 
     @property
     def provider_name(self) -> str:
@@ -134,10 +145,7 @@ class OpenAICompatibleProvider(BaseProvider):
 
         url = f"{self._base_url}/chat/completions"
         try:
-            async with httpx.AsyncClient(
-                timeout=self._timeout,
-                transport=self._transport,
-            ) as client:
+            async with httpx.AsyncClient(**self._client_kwargs(self._timeout)) as client:
                 response = await client.post(url, json=payload, headers=self._headers())
         except httpx.TimeoutException as exc:
             raise ProviderTransientError(
@@ -183,10 +191,7 @@ class OpenAICompatibleProvider(BaseProvider):
         url = f"{self._base_url}/models"
         check_timeout = min(self._timeout, 10.0)
         try:
-            async with httpx.AsyncClient(
-                timeout=check_timeout,
-                transport=self._transport,
-            ) as client:
+            async with httpx.AsyncClient(**self._client_kwargs(check_timeout)) as client:
                 response = await client.get(url, headers=self._headers())
         except httpx.TimeoutException:
             elapsed = round((time.perf_counter() - start) * 1000, 2)

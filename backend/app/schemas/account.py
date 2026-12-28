@@ -76,6 +76,7 @@ class AccountCreate(BaseModel):
     auth_type: AuthType
     pool_names: list[str] = Field(default_factory=lambda: ["default"])
     base_url: str | None = Field(default=None, max_length=500)
+    default_model: str | None = Field(default=None, max_length=200)
     max_concurrency: int = Field(default=1, ge=1)
     credentials: dict[str, Any] | None = None
 
@@ -85,6 +86,7 @@ class AccountUpdate(BaseModel):
 
     label: str | None = Field(default=None, min_length=1, max_length=120)
     base_url: str | None = Field(default=None, max_length=500)
+    default_model: str | None = Field(default=None, max_length=200)
     max_concurrency: int | None = Field(default=None, ge=1)
     status: AccountStatus | None = None
     credentials: dict[str, Any] | None = None
@@ -102,6 +104,7 @@ class AccountRead(BaseModel):
     provider: ProviderType
     auth_type: AuthType
     base_url: str | None = None
+    default_model: str | None = None
     status: AccountStatus
     cooldown_until: datetime | None = None
     max_concurrency: int
@@ -122,10 +125,31 @@ class AccountTestResponse(BaseModel):
     detail: str
 
 
+class DiscoverModelsRequest(BaseModel):
+    """Probe a local gateway or cloud provider and return available model IDs."""
+
+    provider: ProviderType = ProviderType.OPENAI_COMPATIBLE
+    base_url: str | None = Field(default=None, max_length=500)
+    api_key: str | None = None
+    probe_windows_host: bool = True
+
+
+class DiscoverModelsResponse(BaseModel):
+    """Result returned by POST /api/v1/accounts/discover-models."""
+
+    ok: bool
+    resolved_base_url: str
+    models: list[str] = Field(default_factory=list)
+    latency_ms: float = 0.0
+    used_windows_host_fallback: bool = False
+    error: str | None = None
+
+
 class GatewayCompleteRequest(BaseModel):
     """Request body for POST /api/v1/gateway/complete."""
 
     pool_name: str = Field(default="default", min_length=1, max_length=100)
+    account_id: str | None = None
     messages: list[ProviderMessage] = Field(..., min_length=1)
     model_override: str | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)

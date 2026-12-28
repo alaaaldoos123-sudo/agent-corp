@@ -357,6 +357,54 @@ class SmartPoolRouter(BasePoolRouter):
 
         return await provider.detailed_health_check()
 
+    async def complete_for_account(
+        self,
+        account_id: str,
+        request: ProviderRequest,
+    ) -> RoutedResponse:
+        """Run a completion request directly against one specific Account."""
+        start_total = time.perf_counter()
+        async with self._session_factory() as session:
+            account = await session.get(Account, account_id)
+            if account is None:
+                raise ProviderError(
+                    f"Account '{account_id}' was not found.",
+                    provider="router",
+                    status_code=404,
+                )
+            credentials = self._decrypt_credentials(account.encrypted_credentials)
+            label = account.label
+            max_conc = max(1, account.max_concurrency)
+
+        async with self._state_lock:
+            self._in_flight[account_id] = self._in_flight.get(account_id, 0) + 1
+            semaphore = self._get_semaphore(account_id, max_conc)
+
+        try:
+            async with semaphore:
+                provider = self._registry.create(account, credentials)
+                response = await provider.generate(request)
+        except ProviderRateLimitError as exc:
+            await self._persist_cooldown(account_id, exc.retry_after or 30.0)
+            raise
+        except ProviderAuthError:
+            await self._persist_expired(account_id)
+            raise
+        finally:
+            await self.release_account(account_id)
+
+        await self._mark_account_used(account_id)
+        elapsed_ms = round((time.perf_counter() - start_total) * 1000, 2)
+        return RoutedResponse(
+            response=response,
+            used_account_id=account_id,
+            used_account_label=label,
+            used_pool_name="direct-account",
+            latency_ms=elapsed_ms,
+            attempts=1,
+            failover_trace=[],
+        )
+
     async def complete(
         self,
         pool_name: str,

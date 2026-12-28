@@ -92,6 +92,7 @@ class LoginSessionRead(BaseModel):
     prompt_mode: Literal["arg", "stdin"]
     created_account_id: str | None = None
     error_message: str | None = None
+    friendly_error: str | None = None
     exit_code: int | None = None
     started_at: datetime
     finished_at: datetime | None = None

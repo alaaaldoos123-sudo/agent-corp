@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from app.core.network import NetworkConfig, apply_network_env
 from app.db.models import ProviderType
 
 ServiceName = Literal["antigravity", "codex", "copilot"]
@@ -69,7 +70,7 @@ SERVICE_PRESETS: dict[ServiceName, ServicePreset] = {
         display_name="Antigravity (agy)",
         provider_type=ProviderType.ANTIGRAVITY,
         default_pool="antigravity-pool",
-        default_login_cmd=("agy", "-p", "Reply with OK"),
+        default_login_cmd=("agy", "-p", "OK"),
         default_completion_cmd=("agy", "--output-format", "text", "-p"),
         default_prompt_mode="arg",
         binary_candidates=("agy",),
@@ -181,12 +182,14 @@ def ensure_profile_dirs(profile_dir: Path) -> dict[str, Path]:
 def build_isolated_env(
     profile_dir: Path,
     base_env: Mapping[str, str] | None = None,
+    network_config: NetworkConfig | None = None,
 ) -> dict[str, str]:
     """Build a strictly isolated subprocess environment for one AccountIdentity.
 
     Isolates `agy` (`HOME`, `XDG_CONFIG_HOME`), `codex` (`CODEX_HOME`), and standalone
     `copilot` (`COPILOT_HOME`, `COPILOT_CACHE_HOME`, no `DBUS_SESSION_BUS_ADDRESS`).
     Forces `BROWSER=echo` so WSL CLIs print OAuth URLs instead of hanging on xdg-open.
+    Applies `network_config` (defaults to `direct`, stripping dead localhost proxies).
     """
     dirs = ensure_profile_dirs(profile_dir)
     source = base_env if base_env is not None else os.environ
@@ -212,7 +215,9 @@ def build_isolated_env(
     env["BROWSER"] = "echo"
     env["NO_COLOR"] = "1"
     env["CI"] = "0"
-    return env
+
+    effective_net = network_config or NetworkConfig(mode="direct")
+    return apply_network_env(env, effective_net, host_env=source)
 
 
 def inspect_cli_status() -> list[dict[str, Any]]:

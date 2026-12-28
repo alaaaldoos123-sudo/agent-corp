@@ -179,12 +179,25 @@ def safe_credential_hint(
     encrypted_credentials: str | None,
 ) -> tuple[bool, str | None]:
     """Return `(has_credentials, credential_hint)` without ever raising or leaking secrets."""
+    has_creds, hint, _default_model = safe_credential_summary(encryptor, encrypted_credentials)
+    return has_creds, hint
+
+
+def safe_credential_summary(
+    encryptor: CredentialEncryptor,
+    encrypted_credentials: str | None,
+) -> tuple[bool, str | None, str | None]:
+    """Return `(has_credentials, credential_hint, default_model)` safely."""
     if not encrypted_credentials:
-        return False, None
+        return False, None, None
 
     try:
         credentials = encryptor.decrypt_dict(encrypted_credentials)
     except (InvalidToken, ValueError, json.JSONDecodeError):
-        return True, "**** (key mismatch)"
+        return True, "**** (key mismatch)", None
 
-    return True, extract_credential_hint(credentials)
+    raw_model = credentials.get("default_model")
+    default_model = (
+        raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+    )
+    return True, extract_credential_hint(credentials), default_model

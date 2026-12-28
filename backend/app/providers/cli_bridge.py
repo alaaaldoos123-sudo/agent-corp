@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from app.core.network import NetworkConfig, apply_network_env
 from app.providers.base import (
     BaseProvider,
     HealthCheckResult,
@@ -55,11 +56,13 @@ class CLIBridgeProvider(BaseProvider):
         account_id: str | None = None,
         credentials: dict[str, Any] | None = None,
         timeout: float = 60.0,
+        network_config: NetworkConfig | None = None,
     ) -> None:
         self._provider = provider
         self._account_id = account_id
         self._credentials = credentials or {}
         self._timeout = float(self._credentials.get("timeout_seconds") or timeout)
+        self._network_config = network_config or NetworkConfig(mode="direct")
 
     @property
     def provider_name(self) -> str:
@@ -68,9 +71,12 @@ class CLIBridgeProvider(BaseProvider):
     def _build_env(self) -> dict[str, str]:
         profile_dir_raw = self._credentials.get("profile_dir")
         if isinstance(profile_dir_raw, str) and profile_dir_raw.strip():
-            env = build_isolated_env(Path(profile_dir_raw))
+            env = build_isolated_env(
+                Path(profile_dir_raw),
+                network_config=self._network_config,
+            )
         else:
-            env = dict(os.environ)
+            env = apply_network_env(dict(os.environ), self._network_config)
 
         extra_env = self._credentials.get("env")
         if isinstance(extra_env, dict):
