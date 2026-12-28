@@ -8,13 +8,17 @@ from httpx import AsyncClient
 
 @pytest.mark.asyncio
 async def test_default_pool_seeded_on_startup(client: AsyncClient) -> None:
-    """Startup lifespan should seed the `default` pool with least_busy strategy."""
+    """Startup lifespan should seed default, gemini-pool, codex-pool, and copilot-pool."""
     pools_resp = await client.get("/api/v1/pools")
     assert pools_resp.status_code == 200
     pools = pools_resp.json()
-    assert len(pools) == 1
-    assert pools[0]["name"] == "default"
-    assert pools[0]["strategy"] == "least_busy"
+    assert {pool["name"] for pool in pools} == {
+        "default",
+        "gemini-pool",
+        "codex-pool",
+        "copilot-pool",
+    }
+    assert all(pool["strategy"] == "least_busy" for pool in pools)
 
 
 @pytest.mark.asyncio
@@ -102,10 +106,10 @@ async def test_accounts_and_pools_crud_and_gateway(client: AsyncClient) -> None:
     assert gw["used_pool_name"] == "architects"
     assert "Ping orchestrator" in gw["content"]
 
-    # Health endpoint reflects live counts.
+    # Health endpoint reflects live counts (4 seeded default pools + architects).
     health = (await client.get("/api/v1/health")).json()
     assert health["accounts_count"] == 2
-    assert health["pools_count"] == 2
+    assert health["pools_count"] == 5
 
     # Test account health check endpoint.
     test_resp = await client.post(f"/api/v1/accounts/{acc1['id']}/test")

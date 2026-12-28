@@ -40,7 +40,7 @@ async def test_health_endpoint_ok(client: AsyncClient) -> None:
     assert payload["agents_count"] == 5
     assert payload["skills_count"] == 3
     assert payload["accounts_count"] == 0
-    assert payload["pools_count"] == 1
+    assert payload["pools_count"] == 4
     assert "timestamp" in payload
 
 
