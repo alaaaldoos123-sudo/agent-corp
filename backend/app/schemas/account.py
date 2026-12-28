@@ -97,6 +97,7 @@ class AccountRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
+    identity_id: str | None = None
     label: str
     provider: ProviderType
     auth_type: AuthType

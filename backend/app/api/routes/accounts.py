@@ -32,6 +32,7 @@ def _serialize_account(
     )
     return AccountRead(
         id=account.id,
+        identity_id=account.identity_id,
         label=account.label,
         provider=account.provider,
         auth_type=account.auth_type,
