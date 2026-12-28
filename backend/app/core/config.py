@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     app_name: str = "AgentCorp"
     app_env: str = "development"
-    app_version: str = "0.1.0"
+    app_version: str = "0.2.0"
     host: str = "127.0.0.1"
     port: int = 8000
 
@@ -51,8 +51,14 @@ class Settings(BaseSettings):
     ]
     log_level: str = "INFO"
 
-    # Phase 1 placeholder for local Fernet credential encryption.
-    encryption_key: str | None = None
+    # Local encrypted credential vault configuration (Phase 1)
+    agentcorp_master_key: str | None = None
+    encryption_key: str | None = None  # Legacy fallback if AGENTCORP_MASTER_KEY is unset
+    master_key_file: Path = REPO_ROOT / "data" / ".agentcorp.key"
+
+    # Smart Pool Router runtime defaults
+    default_cooldown_seconds: int = 60
+    provider_timeout_seconds: float = 60.0
 
     @field_validator("agents_dir", mode="after")
     @classmethod
