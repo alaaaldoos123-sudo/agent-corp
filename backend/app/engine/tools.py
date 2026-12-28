@@ -104,8 +104,13 @@ def _to_rel_posix(root: Path, target: Path) -> str:
     return target.resolve().relative_to(root.resolve()).as_posix() or "."
 
 
-def tool_list_files(root: Path, path: str = ".", max_depth: int = 3) -> str:
-    """Return a clean indented directory tree up to `max_depth` and `MAX_LIST_ENTRIES`."""
+def tool_list_files(
+    root: Path,
+    path: str = ".",
+    max_depth: int = 3,
+    max_entries: int = MAX_LIST_ENTRIES,
+) -> str:
+    """Return a clean indented directory tree up to `max_depth` and `max_entries`."""
     target = resolve_safe_path(root, path)
     if not target.exists():
         return f"Directory not found: {path}"
@@ -113,6 +118,7 @@ def tool_list_files(root: Path, path: str = ".", max_depth: int = 3) -> str:
         return f"Not a directory: {path}"
 
     clamped_depth = max(1, min(6, int(max_depth)))
+    entry_limit = max(1, min(MAX_LIST_ENTRIES, int(max_entries)))
     lines: list[str] = []
     truncated = False
 
@@ -129,7 +135,7 @@ def tool_list_files(root: Path, path: str = ".", max_depth: int = 3) -> str:
             return
 
         for entry in entries:
-            if len(lines) >= MAX_LIST_ENTRIES:
+            if len(lines) >= entry_limit:
                 truncated = True
                 return
             try:
@@ -156,7 +162,7 @@ def tool_list_files(root: Path, path: str = ".", max_depth: int = 3) -> str:
         return f"(empty directory: {path})"
     header = f"Files in {_to_rel_posix(root, target)} (max_depth={clamped_depth}):"
     if truncated:
-        lines.append(f"... (truncated at {MAX_LIST_ENTRIES} entries)")
+        lines.append(f"... (truncated at {entry_limit} entries)")
     return "\n".join([header, *lines])
 
 

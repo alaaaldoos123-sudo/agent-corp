@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Account, AccountPool, AccountPoolMember, AuthType, ProviderType
 from app.db.session import build_engine, init_db
+from app.engine.prompt_builder import compile_agent_system_prompt
+from app.engine.runner import parse_tool_call
 from app.engine.tools import (
     SandboxSecurityError,
     resolve_safe_path,
@@ -27,8 +29,10 @@ from app.providers.base import (
     ProviderResponse,
     TokenUsage,
 )
+from app.providers.cli_bridge import CLIBridgeProvider
 from app.providers.registry import ProviderRegistry
 from app.providers.router import SmartPoolRouter
+from app.schemas.agent import AgentDefinition
 
 
 class _ScriptedProvider(BaseProvider):
@@ -385,3 +389,184 @@ async def test_agent_binding_persistence_and_phase_15_db_upgrade(
             assert existing == "codex-pool"
     finally:
         await engine.dispose()
+
+
+def test_compiled_prompt_includes_snapshot_and_relay_framing(tmp_path: Path) -> None:
+    """Prompt embeds workspace tree snapshot and explicit plain-text relay instructions."""
+    ws = tmp_path / "snap_repo"
+    ws.mkdir()
+    for idx in range(5):
+        (ws / f"file_{idx}.py").write_text("pass\n", encoding="utf-8")
+
+    snapshot = tool_list_files(ws, ".", max_depth=2, max_entries=3)
+    assert "truncated at 3 entries" in snapshot
+
+    agent = AgentDefinition(
+        slug="reviewer",
+        name="Reviewer",
+        role_title="Code Reviewer",
+        department="Engineering",
+        preferred_pool="default",
+        skills=[],
+        allowed_tools=["read_file"],
+        system_prompt="Review code carefully.",
+        source_file="reviewer.yaml",
+    )
+    compiled = compile_agent_system_prompt(
+        agent=agent,
+        skills=[],
+        workspace_name="snap_repo",
+        workspace_root=str(ws),
+        mode="read_only",
+        workspace_tree=snapshot,
+    )
+    normalized = " ".join(compiled.split())
+    assert "Workspace Snapshot (Top-Level Files)" in compiled
+    assert "file_0.py" in compiled
+    assert "NOT native function-calling tools" in normalized
+    assert "external host orchestrator (AgentCorp)" in compiled
+
+
+def test_parse_tool_call_json_fallback_and_ignores_unrelated_json() -> None:
+    """Fallback parses allowed ```json relay blocks while ignoring unrelated JSON."""
+    parsed = parse_tool_call(
+        'Let me inspect that:\n```json\n{"tool": "read_file", "args": {"path": "README.md"}}\n```'
+    )
+    assert parsed is not None
+    assert parsed.parse_error is None
+    assert parsed.tool == "read_file"
+    assert parsed.args == {"path": "README.md"}
+
+    # Unrelated JSON and unknown tool names must NOT be treated as tool calls.
+    assert parse_tool_call('```json\n{"status": "ok", "count": 3}\n```') is None
+    assert (
+        parse_tool_call('```json\n{"tool": "shell_exec", "args": {"cmd": "ls"}}\n```')
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal_text",
+    [
+        (
+            "The required AgentCorp tools (list_files, read_file, search_code) are not "
+            "available to me in this session, and your instructions forbid using other tools."
+        ),
+        "الأدوات المطلوبة مثل read_file و list_files غير متاحة لي ولا أستطيع قراءة الملفات.",
+    ],
+)
+async def test_step1_refusal_nudge_recovery(
+    app_instance: FastAPI,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    refusal_text: str,
+) -> None:
+    """Step-1 tool refusal (English/Arabic) triggers one nudge and recovers via read_file."""
+    ws_dir = tmp_path / "nudge_repo"
+    ws_dir.mkdir(exist_ok=True)
+    (ws_dir / "README.md").write_text("AgentCorp Nudge Sentinel\n", encoding="utf-8")
+
+    ws_id = (
+        await client.post("/api/v1/workspaces", json={"name": "nudge", "root_path": str(ws_dir)})
+    ).json()["id"]
+
+    pool = AccountPool(name=f"nudge-pool-{len(refusal_text)}")
+    acc = Account(
+        label=f"nudge-acc-{len(refusal_text)}",
+        provider=ProviderType.MOCK,
+        auth_type=AuthType.LOCAL_GATEWAY,
+        encrypted_credentials=app_instance.state.encryptor.encrypt_dict({"mock_mode": "ok"}),
+    )
+    db_session.add_all([pool, acc])
+    await db_session.flush()
+    db_session.add(AccountPoolMember(account_id=acc.id, pool_id=pool.id, priority=1))
+    await db_session.commit()
+
+    recorded_requests: list[ProviderRequest] = []
+
+    class _RecordingScriptedProvider(BaseProvider):
+        def __init__(self, account_id: str, turns: list[str]) -> None:
+            self._account_id = account_id
+            self._turns = turns
+
+        @property
+        def provider_name(self) -> str:
+            return "mock"
+
+        async def generate(self, request: ProviderRequest) -> ProviderResponse:
+            recorded_requests.append(request)
+            content = self._turns.pop(0) if self._turns else "done"
+            return ProviderResponse(
+                content=content,
+                model="scripted-v1",
+                provider="mock",
+                account_id=self._account_id,
+                usage=TokenUsage(total_tokens=15),
+            )
+
+        async def health_check(self) -> bool:
+            return True
+
+    class _RecordingRegistry(ProviderRegistry):
+        def __init__(self, turns: list[str]) -> None:
+            super().__init__()
+            self._turns = list(turns)
+
+        def create(
+            self,
+            account: Account,
+            credentials: dict[str, Any] | None = None,
+        ) -> BaseProvider:
+            return _RecordingScriptedProvider(account.id, self._turns)
+
+    router = SmartPoolRouter(
+        session_factory=app_instance.state.session_factory,
+        encryptor=app_instance.state.encryptor,
+        registry=_RecordingRegistry(
+            [
+                refusal_text,
+                '```json\n{"tool": "read_file", "args": {"path": "README.md"}}\n```',
+                "Confirmed README contains AgentCorp Nudge Sentinel.",
+            ]
+        ),
+    )
+    app_instance.state.mission_manager._pool_router = router
+    app_instance.state.mission_manager._runner._pool_router = router
+
+    await client.patch(
+        "/api/v1/agents/code_reviewer/binding",
+        json={"target_pool_name": pool.name, "max_steps": 6},
+    )
+
+    launch = await client.post(
+        "/api/v1/missions",
+        json={
+            "workspace_id": ws_id,
+            "prompt": "Read README.md and summarize.",
+            "agent_ids": ["code_reviewer"],
+            "mode": "read_only",
+        },
+    )
+    assert launch.status_code == 201
+    mission = await _poll_mission(client, launch.json()["id"])
+    assert mission["status"] == "completed"
+    run = mission["runs"][0]
+    assert run["final_output"] == "Confirmed README contains AgentCorp Nudge Sentinel."
+    assert any(s["tool_name"] == "read_file" and "Sentinel" in s["content"] for s in run["steps"])
+    # Initial system prompt includes snapshot; turn 2 includes the one-time relay reminder.
+    assert "README.md" in recorded_requests[0].messages[0].content
+    assert any(
+        "do NOT need native runtime tools" in m.content for m in recorded_requests[1].messages
+    )
+
+
+def test_cli_bridge_neutral_cwd_isolated_per_profile(tmp_path: Path) -> None:
+    """CLIBridgeProvider uses an isolated empty sandbox_cwd inside each profile directory."""
+    profile_dir = tmp_path / "profile_01"
+    provider = CLIBridgeProvider(provider="codex", credentials={"profile_dir": str(profile_dir)})
+    cwd = provider._neutral_cwd()
+    assert cwd == profile_dir / "sandbox_cwd"
+    assert cwd.is_dir()
+    assert list(cwd.iterdir()) == []

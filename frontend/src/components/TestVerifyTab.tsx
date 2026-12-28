@@ -192,6 +192,7 @@ export default function TestVerifyTab({
           <span className="font-medium text-slate-300">Message</span>
           <textarea
             rows={3}
+            dir="auto"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
@@ -264,7 +265,10 @@ export default function TestVerifyTab({
                     </span>
                   </div>
 
-                  <div className="whitespace-pre-wrap rounded-xl bg-slate-950/80 p-4 text-sm leading-relaxed text-slate-100 ring-1 ring-inset ring-slate-800">
+                  <div
+                    dir="auto"
+                    className="whitespace-pre-wrap rounded-xl bg-slate-950/80 p-4 text-sm leading-relaxed text-slate-100 ring-1 ring-inset ring-slate-800"
+                  >
                     {entry.response.content}
                   </div>
                 </div>

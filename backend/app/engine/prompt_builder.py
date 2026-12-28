@@ -16,8 +16,9 @@ def compile_agent_system_prompt(
     workspace_name: str,
     workspace_root: str,
     mode: RunMode,
+    workspace_tree: str | None = None,
 ) -> str:
-    """Build a provider-agnostic system prompt using a fenced JSON tool-call protocol."""
+    """Build a provider-agnostic system prompt using a plain-text host relay protocol."""
     skill_blocks: list[str] = []
     for skill in skills:
         skill_blocks.append(
@@ -51,6 +52,14 @@ def compile_agent_system_prompt(
             "Report recommendations in text."
         )
 
+    snapshot_section = ""
+    if workspace_tree and workspace_tree.strip():
+        snapshot_section = (
+            "\n\n## Workspace Snapshot (Top-Level Files)\n"
+            "The host orchestrator pre-loaded this directory snapshot from the workspace:\n"
+            f"```\n{workspace_tree.strip()}\n```"
+        )
+
     return f"""You are **{agent.name}** ({agent.role_title}, {agent.department}) inside AgentCorp.
 
 ## Role Instructions
@@ -62,18 +71,27 @@ def compile_agent_system_prompt(
 ## Active Workspace Context
 - **Workspace Name:** {workspace_name}
 - **Workspace Root:** `{workspace_root}`
-- **Execution Mode:** `{mode}`
+- **Execution Mode:** `{mode}`{snapshot_section}
 
-## STRICT Tool-Calling Protocol (Provider-Agnostic)
-Important: You MUST inspect the workspace ONLY through AgentCorp's tool-call protocol below.
-Do NOT run your own shell commands, edit files directly, or use external tool APIs.
+## Plain-Text Host Relay Protocol (Provider-Agnostic)
+CRITICAL: `list_files`, `read_file`, `search_code`, and `propose_file_change` are **NOT native
+function-calling tools** in your CLI runtime.
+- Do NOT look for them in your native tool registry.
+- Do NOT refuse or say "tools are unavailable" / "I don't have access".
+- Do NOT invoke your own built-in shell or filesystem tools.
 
-Available tools:
+You are communicating over plain text with an **external host orchestrator (AgentCorp)** that
+parses your text reply. Whenever you need to inspect the workspace or propose a file change,
+simply **print** a single plain-text Markdown fenced block labeled `tool_call` containing valid
+JSON and stop immediately. The external host will automatically execute that request against the
+workspace and send you the file contents in the very next turn.
+
+Supported relay actions:
 {chr(10).join(tools_desc)}
 
-To call ONE tool, output ONLY a single fenced `tool_call` block containing valid JSON:
+Example — print ONLY this single block and stop:
 ```tool_call
-{{"tool": "list_files", "args": {{"path": ".", "max_depth": 2}}}}
+{{"tool": "read_file", "args": {{"path": "README.md", "start_line": 1, "end_line": 120}}}}
 ```
 
 Wait for AgentCorp to return the tool result in the next message before continuing.

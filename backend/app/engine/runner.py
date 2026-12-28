@@ -28,9 +28,45 @@ from app.schemas.agent import AgentDefinition, SkillDefinition
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_RESULT_CHARS = 16_000
+ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(
+    {"list_files", "read_file", "search_code", "propose_file_change"}
+)
 
 _FENCED_TOOL_RE = re.compile(r"```tool_call\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _XML_TOOL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_JSON_FENCED_RE = re.compile(r"```json\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+
+_REFUSAL_PHRASES: tuple[str, ...] = (
+    "not available",
+    "unavailable",
+    "don't have access",
+    "do not have access",
+    "cannot access",
+    "no access",
+    "forbid",
+    "not registered",
+    "غير متاح",
+    "غير متاحة",
+    "لا أستطيع قراءة",
+    "لا يمكنني قراءة",
+    "لا تتوفر",
+)
+
+_REFUSAL_NUDGE_MESSAGE = (
+    "Reminder: You do NOT need native runtime tools. Simply output a plain-text "
+    '```tool_call block with JSON (e.g. {"tool": "read_file", '
+    '"args": {"path": "README.md"}}) and stop — the external AgentCorp host will '
+    "read the file and reply with its contents."
+)
+
+
+def _looks_like_tool_refusal(text: str) -> bool:
+    """Detect step-1 refusals where an agentic CLI looks for native tool declarations."""
+    lowered = text.lower()
+    mentions_tool = any(name in lowered for name in ALLOWED_TOOL_NAMES)
+    if not mentions_tool:
+        return False
+    return any(phrase in lowered for phrase in _REFUSAL_PHRASES)
 
 
 @dataclass(slots=True)
@@ -44,28 +80,59 @@ class ParsedToolCall:
 
 
 def parse_tool_call(text: str) -> ParsedToolCall | None:
-    """Extract and validate a fenced or XML `tool_call` JSON block if present."""
+    """Extract and validate a fenced `tool_call`, XML `<tool_call>`, or fallback JSON block."""
     match = _FENCED_TOOL_RE.search(text) or _XML_TOOL_RE.search(text)
-    if not match:
-        return None
+    if match:
+        raw = match.group(1).strip()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            return ParsedToolCall(parse_error=f"Malformed tool_call JSON: {exc}", raw_block=raw)
 
-    raw = match.group(1).strip()
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        return ParsedToolCall(parse_error=f"Malformed tool_call JSON: {exc}", raw_block=raw)
+        if not isinstance(payload, dict):
+            return ParsedToolCall(
+                parse_error="tool_call payload must be a JSON object.",
+                raw_block=raw,
+            )
 
-    if not isinstance(payload, dict):
-        return ParsedToolCall(parse_error="tool_call payload must be a JSON object.", raw_block=raw)
+        tool_name = payload.get("tool") or payload.get("name")
+        args = payload.get("args") if "args" in payload else {}
+        if args is None:
+            args = {}
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return ParsedToolCall(
+                parse_error="tool_call is missing string 'tool' name.",
+                raw_block=raw,
+            )
+        if not isinstance(args, dict):
+            return ParsedToolCall(
+                parse_error="tool_call 'args' must be a JSON object.",
+                raw_block=raw,
+            )
 
-    tool_name = payload.get("tool") or payload.get("name")
-    args = payload.get("args") or {}
-    if not isinstance(tool_name, str) or not tool_name.strip():
-        return ParsedToolCall(parse_error="tool_call is missing string 'tool' name.", raw_block=raw)
-    if not isinstance(args, dict):
-        return ParsedToolCall(parse_error="tool_call 'args' must be a JSON object.", raw_block=raw)
+        return ParsedToolCall(tool=tool_name.strip(), args=args, raw_block=raw)
 
-    return ParsedToolCall(tool=tool_name.strip(), args=args, raw_block=raw)
+    # Safe fallback: accept a ```json block only if it explicitly targets an allowed relay tool.
+    for json_match in _JSON_FENCED_RE.finditer(text):
+        raw = json_match.group(1).strip()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        tool_name = payload.get("tool") or payload.get("name")
+        args = payload.get("args") if "args" in payload else {}
+        if args is None:
+            args = {}
+        if (
+            isinstance(tool_name, str)
+            and tool_name.strip() in ALLOWED_TOOL_NAMES
+            and isinstance(args, dict)
+        ):
+            return ParsedToolCall(tool=tool_name.strip(), args=args, raw_block=raw)
+
+    return None
 
 
 def _truncate_output(text: str) -> str:
@@ -209,12 +276,23 @@ class AgentRunner:
         """Execute the full loop for one AgentRun and return its terminal status."""
         await self._update_run(run_id, status="running")
 
+        workspace_tree: str | None = None
+        try:
+            workspace_tree = tool_list_files(workspace_root, path=".", max_depth=2, max_entries=60)
+        except Exception as exc:
+            logger.warning(
+                "Could not snapshot workspace tree for %s: %s",
+                workspace_root,
+                exc,
+            )
+
         system_prompt = compile_agent_system_prompt(
             agent=agent,
             skills=skills,
             workspace_name=workspace_name,
             workspace_root=str(workspace_root),
             mode=mode,
+            workspace_tree=workspace_tree,
         )
         messages: list[ProviderMessage] = [
             ProviderMessage(role="system", content=system_prompt),
@@ -225,6 +303,7 @@ class AgentRunner:
         total_latency_ms = 0.0
         step_counter = 0
         clamped_max_steps = max(1, min(15, max_steps))
+        nudged = False
 
         try:
             for turn in range(1, clamped_max_steps + 1):
@@ -241,6 +320,28 @@ class AgentRunner:
                 parsed = parse_tool_call(text)
 
                 if parsed is None:
+                    if (
+                        turn == 1
+                        and clamped_max_steps > 1
+                        and not nudged
+                        and _looks_like_tool_refusal(text)
+                    ):
+                        nudged = True
+                        await self._record_step(
+                            run_id=run_id,
+                            step_number=step_counter,
+                            kind="llm_call",
+                            content=text,
+                            account_label=routed.used_account_label,
+                            model_used=routed.response.model,
+                            latency_ms=routed.latency_ms,
+                        )
+                        messages.append(ProviderMessage(role="assistant", content=text))
+                        messages.append(
+                            ProviderMessage(role="user", content=_REFUSAL_NUDGE_MESSAGE)
+                        )
+                        continue
+
                     await self._record_step(
                         run_id=run_id,
                         step_number=step_counter,

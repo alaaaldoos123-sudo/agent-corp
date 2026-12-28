@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from app.core.config import REPO_ROOT
 from app.core.network import NetworkConfig, apply_network_env
 from app.providers.base import (
     BaseProvider,
@@ -71,6 +72,16 @@ class CLIBridgeProvider(BaseProvider):
     @property
     def provider_name(self) -> str:
         return self._provider
+
+    def _neutral_cwd(self) -> Path:
+        """Return an empty sandbox directory so agentic CLIs cannot touch the host repo directly."""
+        profile_dir_raw = self._credentials.get("profile_dir")
+        if isinstance(profile_dir_raw, str) and profile_dir_raw.strip():
+            cwd = Path(profile_dir_raw) / "sandbox_cwd"
+        else:
+            cwd = REPO_ROOT / "data" / "cli_sandbox_cwd"
+        cwd.mkdir(parents=True, exist_ok=True)
+        return cwd
 
     def _build_env(self) -> dict[str, str]:
         profile_dir_raw = self._credentials.get("profile_dir")
@@ -265,6 +276,7 @@ class CLIBridgeProvider(BaseProvider):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                cwd=str(self._neutral_cwd()),
             )
         except OSError as exc:
             raise ProviderError(
@@ -324,6 +336,7 @@ class CLIBridgeProvider(BaseProvider):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=self._build_env(),
+                cwd=str(self._neutral_cwd()),
             )
             stdout_raw, stderr_raw = await asyncio.wait_for(
                 proc.communicate(),

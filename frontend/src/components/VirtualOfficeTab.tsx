@@ -408,6 +408,7 @@ export default function VirtualOfficeTab({ agents }: VirtualOfficeTabProps) {
 
         <textarea
           rows={3}
+          dir="auto"
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           placeholder="What should the team inspect, review, design, or propose?"
@@ -471,7 +472,7 @@ export default function VirtualOfficeTab({ agents }: VirtualOfficeTabProps) {
                         {m.completed_runs}/{m.run_count}
                       </span>
                     </div>
-                    <p className="mt-1.5 line-clamp-2 text-slate-200">{m.prompt}</p>
+                    <p dir="auto" className="mt-1.5 line-clamp-2 text-slate-200">{m.prompt}</p>
                     {m.pending_proposals > 0 && (
                       <p className="mt-1 text-[10px] font-medium text-amber-300">
                         {m.pending_proposals} pending diff(s)
@@ -501,7 +502,7 @@ export default function VirtualOfficeTab({ agents }: VirtualOfficeTabProps) {
                           mode: <code className="text-slate-200">{activeMission.mode}</code>
                         </span>
                       </div>
-                      <p className="mt-2 text-sm text-white">{activeMission.prompt}</p>
+                      <p dir="auto" className="mt-2 text-sm text-white">{activeMission.prompt}</p>
                     </div>
                     {["queued", "running"].includes(activeMission.status) && (
                       <button
@@ -579,7 +580,10 @@ export default function VirtualOfficeTab({ agents }: VirtualOfficeTabProps) {
                         <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                           Final Output
                         </h4>
-                        <div className="whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950/80 p-4 text-sm leading-relaxed text-slate-100">
+                        <div
+                          dir="auto"
+                          className="whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950/80 p-4 text-sm leading-relaxed text-slate-100"
+                        >
                           {selectedRun.final_output}
                         </div>
                       </div>
@@ -616,7 +620,7 @@ export default function VirtualOfficeTab({ agents }: VirtualOfficeTabProps) {
                                     {prop.status}
                                   </span>
                                 </div>
-                                <p className="mt-1 text-xs text-slate-400">{prop.summary}</p>
+                                <p dir="auto" className="mt-1 text-xs text-slate-400">{prop.summary}</p>
                               </div>
 
                               {prop.status === "pending" && (
@@ -682,7 +686,10 @@ export default function VirtualOfficeTab({ agents }: VirtualOfficeTabProps) {
                                   args: {step.tool_args_json}
                                 </pre>
                               )}
-                              <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-slate-300">
+                              <pre
+                                dir="auto"
+                                className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-slate-300"
+                              >
                                 {step.content}
                               </pre>
                             </div>

@@ -1,4 +1,4 @@
-"""Isolated in-memory async SQLite fixtures for backend tests."""
+"""Isolated per-test async SQLite fixtures for backend tests."""
 
 from __future__ import annotations
 
@@ -18,12 +18,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 @pytest_asyncio.fixture
 async def test_settings(tmp_path: Path) -> Settings:
-    """Return isolated settings using an in-memory SQLite DB and per-test vault key."""
+    """Return isolated settings using a per-test WAL SQLite DB and vault key."""
     return Settings(
         app_name="AgentCorp",
         app_env="testing",
         app_version="0.2.5",
-        database_url="sqlite+aiosqlite:///:memory:",
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'test.db').as_posix()}",
         agents_dir=REPO_ROOT / "agents",
         skills_dir=REPO_ROOT / "skills",
         master_key_file=tmp_path / ".agentcorp.key",
