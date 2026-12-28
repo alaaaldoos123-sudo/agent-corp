@@ -38,10 +38,12 @@ class ProviderType(enum.StrEnum):
     """Supported AI provider adapters."""
 
     GEMINI = "gemini"
+    ANTIGRAVITY = "antigravity"
     COPILOT = "copilot"
     CODEX = "codex"
     OPENAI_COMPATIBLE = "openai_compatible"
     ANTHROPIC = "anthropic"
+    MOCK = "mock"
 
 
 class AuthType(enum.StrEnum):
@@ -158,15 +160,45 @@ class AccountPoolMember(Base):
     pool: Mapped[AccountPool] = relationship(back_populates="memberships")
 
 
+class AccountIdentity(Base):
+    """Human/email identity grouping isolated CLI credentials across multiple AI services."""
+
+    __tablename__ = "account_identities"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    slug: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    profile_dir: Mapped[str] = mapped_column(String(1024), nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+    accounts: Mapped[list[Account]] = relationship(
+        back_populates="identity",
+        passive_deletes=True,
+    )
+
+
 class Account(Base):
     """Provider account credential and concurrency metadata (decoupled from agents)."""
 
     __tablename__ = "accounts"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    identity_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("account_identities.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
     label: Mapped[str] = mapped_column(String(120), nullable=False)
     provider: Mapped[ProviderType] = mapped_column(
-        Enum(ProviderType, native_enum=False),
+        Enum(ProviderType, native_enum=False, create_constraint=False),
         nullable=False,
         index=True,
     )
@@ -192,6 +224,7 @@ class Account(Base):
         DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
     )
 
+    identity: Mapped[AccountIdentity | None] = relationship(back_populates="accounts")
     pool_memberships: Mapped[list[AccountPoolMember]] = relationship(
         back_populates="account",
         cascade="all, delete-orphan",

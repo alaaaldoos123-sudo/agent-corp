@@ -1,4 +1,4 @@
-"""FastAPI application factory with CORS, lifespan DB bootstrap, and YAML registry sync."""
+"""FastAPI application factory with CORS, lifespan DB bootstrap, vault, router, and login mgr."""
 
 from __future__ import annotations
 
@@ -8,14 +8,42 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
+from app.core.network import NetworkManager
+from app.core.security import FernetCredentialEncryptor
+from app.db.models import AccountPool, PoolStrategy
 from app.db.session import build_engine, build_session_factory, init_db
 from app.engine.agent_loader import AgentLoader, sync_agents_to_db
+from app.providers.auth_flows import LoginSessionManager
+from app.providers.presets import DEFAULT_POOLS
+from app.providers.registry import ProviderRegistry
+from app.providers.router import SmartPoolRouter
 
 logger = logging.getLogger(__name__)
+
+
+async def _ensure_default_pools(session: AsyncSession) -> None:
+    """Idempotently seed core pools (`default`, `gemini-pool`, `codex-pool`, `copilot-pool`)."""
+    existing = set((await session.execute(select(AccountPool.name))).scalars().all())
+    created: list[str] = []
+    for pool_name, description in DEFAULT_POOLS:
+        if pool_name not in existing:
+            session.add(
+                AccountPool(
+                    name=pool_name,
+                    strategy=PoolStrategy.LEAST_BUSY,
+                    description=description,
+                )
+            )
+            created.append(pool_name)
+    if created:
+        await session.commit()
+        logger.info("Seeded default account pool(s): %s", ", ".join(created))
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -29,6 +57,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session_factory = build_session_factory(engine)
         await init_db(engine)
 
+        master_key = runtime_settings.agentcorp_master_key or runtime_settings.encryption_key
+        network_manager = NetworkManager(runtime_settings.network_settings_file)
+        encryptor = FernetCredentialEncryptor(
+            secret_key=master_key,
+            key_file=runtime_settings.master_key_file,
+        )
+        provider_registry = ProviderRegistry(
+            timeout=runtime_settings.provider_timeout_seconds,
+            network_manager=network_manager,
+        )
+        pool_router = SmartPoolRouter(
+            session_factory=session_factory,
+            encryptor=encryptor,
+            registry=provider_registry,
+            default_cooldown_seconds=runtime_settings.default_cooldown_seconds,
+            default_timeout_seconds=runtime_settings.provider_timeout_seconds,
+        )
+        login_manager = LoginSessionManager(
+            session_factory=session_factory,
+            encryptor=encryptor,
+            pool_router=pool_router,
+            network_manager=network_manager,
+        )
+
         loader = AgentLoader(
             agents_dir=runtime_settings.agents_dir,
             skills_dir=runtime_settings.skills_dir,
@@ -36,6 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         agents, _skills = loader.reload()
 
         async with session_factory() as session:
+            await _ensure_default_pools(session)
             sync_counts = await sync_agents_to_db(session, agents)
             logger.info("Agent YAML sync complete: %s", sync_counts)
 
@@ -43,10 +96,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.engine = engine
         app.state.session_factory = session_factory
         app.state.agent_loader = loader
+        app.state.network_manager = network_manager
+        app.state.encryptor = encryptor
+        app.state.provider_registry = provider_registry
+        app.state.pool_router = pool_router
+        app.state.login_manager = login_manager
 
         try:
             yield
         finally:
+            await login_manager.close_all()
             await engine.dispose()
             logger.info("Database engine disposed.")
 

@@ -17,4 +17,6 @@ class HealthResponse(BaseModel):
     database: Literal["connected", "unavailable"]
     agents_count: int
     skills_count: int
+    accounts_count: int = 0
+    pools_count: int = 0
     timestamp: datetime
