@@ -1,0 +1,346 @@
+"""SQLAlchemy 2.0 async ORM schema for AgentCorp."""
+
+from __future__ import annotations
+
+import enum
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def utc_now() -> datetime:
+    """Return timezone-aware current UTC timestamp."""
+    return datetime.now(UTC)
+
+
+def generate_uuid() -> str:
+    """Generate a canonical UUID4 string primary key."""
+    return str(uuid.uuid4())
+
+
+class Base(DeclarativeBase):
+    """Declarative base class for all AgentCorp ORM models."""
+
+
+class ProviderType(enum.StrEnum):
+    """Supported AI provider adapters."""
+
+    GEMINI = "gemini"
+    COPILOT = "copilot"
+    CODEX = "codex"
+    OPENAI_COMPATIBLE = "openai_compatible"
+    ANTHROPIC = "anthropic"
+
+
+class AuthType(enum.StrEnum):
+    """Authentication mechanism for a provider account.
+
+    Primary/core mechanisms: `oauth`, `api_key`, `cli_bridge`, `local_gateway`.
+    `session` is kept only as an optional, non-core compatibility value and is
+    intentionally de-emphasized for open-source safety and maintainability.
+    """
+
+    OAUTH = "oauth"
+    API_KEY = "api_key"
+    CLI_BRIDGE = "cli_bridge"
+    LOCAL_GATEWAY = "local_gateway"
+    SESSION = "session"  # Optional / non-core; prefer official auth or CLI bridges.
+
+
+class AccountStatus(enum.StrEnum):
+    """Runtime health status of a provider account."""
+
+    ACTIVE = "active"
+    COOLDOWN = "cooldown"
+    EXPIRED = "expired"
+    DISABLED = "disabled"
+
+
+class PoolStrategy(enum.StrEnum):
+    """Account selection strategy applied when routing work inside a pool."""
+
+    ROUND_ROBIN = "round_robin"
+    LEAST_BUSY = "least_busy"
+    FAILOVER = "failover"
+    PRIORITY = "priority"
+
+
+class AgentSource(enum.StrEnum):
+    """Origin of an AgentProfile record."""
+
+    YAML = "yaml"
+    CUSTOM = "custom"
+
+
+class ExecutionMode(enum.StrEnum):
+    """Execution mode for orchestrating tasks and subtasks."""
+
+    SEQUENTIAL = "sequential"
+    PARALLEL = "parallel"
+
+
+class TaskStatus(enum.StrEnum):
+    """Lifecycle states of a TaskRun."""
+
+    PENDING = "pending"
+    QUEUED = "queued"
+    RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class AccountPool(Base):
+    """Logical pool grouping provider accounts with routing policy metadata."""
+
+    __tablename__ = "account_pools"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    name: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    strategy: Mapped[PoolStrategy] = mapped_column(
+        Enum(PoolStrategy, native_enum=False),
+        default=PoolStrategy.LEAST_BUSY,
+        nullable=False,
+    )
+    fallback_pool_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+    memberships: Mapped[list[AccountPoolMember]] = relationship(
+        back_populates="pool",
+        cascade="all, delete-orphan",
+    )
+    accounts: Mapped[list[Account]] = relationship(
+        secondary="account_pool_members",
+        back_populates="pools",
+        viewonly=True,
+    )
+
+
+class AccountPoolMember(Base):
+    """Many-to-many join table linking Accounts to AccountPools with priority."""
+
+    __tablename__ = "account_pool_members"
+
+    account_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("accounts.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    pool_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("account_pools.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    priority: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+    account: Mapped[Account] = relationship(back_populates="pool_memberships")
+    pool: Mapped[AccountPool] = relationship(back_populates="memberships")
+
+
+class Account(Base):
+    """Provider account credential and concurrency metadata (decoupled from agents)."""
+
+    __tablename__ = "accounts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    provider: Mapped[ProviderType] = mapped_column(
+        Enum(ProviderType, native_enum=False),
+        nullable=False,
+        index=True,
+    )
+    auth_type: Mapped[AuthType] = mapped_column(
+        Enum(AuthType, native_enum=False),
+        nullable=False,
+    )
+    encrypted_credentials: Mapped[str | None] = mapped_column(Text, nullable=True)
+    base_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    status: Mapped[AccountStatus] = mapped_column(
+        Enum(AccountStatus, native_enum=False),
+        default=AccountStatus.ACTIVE,
+        nullable=False,
+        index=True,
+    )
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+    pool_memberships: Mapped[list[AccountPoolMember]] = relationship(
+        back_populates="account",
+        cascade="all, delete-orphan",
+    )
+    pools: Mapped[list[AccountPool]] = relationship(
+        secondary="account_pool_members",
+        back_populates="accounts",
+        viewonly=True,
+    )
+    task_runs: Mapped[list[TaskRun]] = relationship(back_populates="used_account")
+
+
+class AgentProfile(Base):
+    """Virtual employee persona persisted in SQLite and seeded from `/agents/*.yaml`.
+
+    Startup sync updates rows where `source == 'yaml'` and `is_customized is False`,
+    ensuring user edits made via UI/API are never overwritten.
+    """
+
+    __tablename__ = "agent_profiles"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    slug: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    role_title: Mapped[str] = mapped_column(String(150), nullable=False)
+    department: Mapped[str] = mapped_column(String(120), nullable=False)
+    system_prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    preferred_pool: Mapped[str] = mapped_column(
+        String(100), default="default", index=True, nullable=False
+    )
+    model_override: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    skills_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    allowed_tools_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    source: Mapped[AgentSource] = mapped_column(
+        Enum(AgentSource, native_enum=False),
+        default=AgentSource.YAML,
+        nullable=False,
+    )
+    is_customized: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+
+class WorkspaceProject(Base):
+    """Local software repository managed by AgentCorp."""
+
+    __tablename__ = "workspace_projects"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    root_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+    task_runs: Mapped[list[TaskRun]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )
+
+
+class TaskRun(Base):
+    """Unit of orchestrated work supporting hierarchical subtasks and Git worktree isolation."""
+
+    __tablename__ = "task_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("workspace_projects.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    parent_task_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("task_runs.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    assigned_agent_slug: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
+    used_account_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("accounts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    title: Mapped[str] = mapped_column(String(250), nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    execution_mode: Mapped[ExecutionMode] = mapped_column(
+        Enum(ExecutionMode, native_enum=False),
+        default=ExecutionMode.SEQUENTIAL,
+        nullable=False,
+    )
+    status: Mapped[TaskStatus] = mapped_column(
+        Enum(TaskStatus, native_enum=False),
+        default=TaskStatus.PENDING,
+        index=True,
+        nullable=False,
+    )
+    # Phase 3 parallel execution & observability fields
+    branch_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    worktree_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    token_usage_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+    output_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    project: Mapped[WorkspaceProject] = relationship(back_populates="task_runs")
+    used_account: Mapped[Account | None] = relationship(back_populates="task_runs")
+    parent_task: Mapped[TaskRun | None] = relationship(
+        remote_side="TaskRun.id",
+        back_populates="subtasks",
+    )
+    subtasks: Mapped[list[TaskRun]] = relationship(back_populates="parent_task")
+    event_logs: Mapped[list[TaskEventLog]] = relationship(
+        back_populates="task",
+        cascade="all, delete-orphan",
+        order_by="TaskEventLog.sequence",
+    )
+
+
+class TaskEventLog(Base):
+    """Append-only structured audit and streaming event log for a TaskRun."""
+
+    __tablename__ = "task_event_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    task_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("task_runs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    sequence: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    level: Mapped[str] = mapped_column(String(20), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+
+    task: Mapped[TaskRun] = relationship(back_populates="event_logs")

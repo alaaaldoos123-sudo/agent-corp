@@ -1,0 +1,71 @@
+"""Application configuration powered by pydantic-settings."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _resolve_registry_path(raw: Path, default_subdir: str) -> Path:
+    """Resolve relative registry paths against CWD if present, else repo root."""
+    if raw.is_absolute():
+        return raw
+    cwd_candidate = (Path.cwd() / raw).resolve()
+    if cwd_candidate.exists():
+        return cwd_candidate
+    repo_candidate = (REPO_ROOT / raw).resolve()
+    if repo_candidate.exists():
+        return repo_candidate
+    return (REPO_ROOT / default_subdir).resolve()
+
+
+class Settings(BaseSettings):
+    """Typed runtime settings loaded from environment variables or root `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(REPO_ROOT / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "AgentCorp"
+    app_env: str = "development"
+    app_version: str = "0.1.0"
+    host: str = "127.0.0.1"
+    port: int = 8000
+
+    database_url: str = (
+        f"sqlite+aiosqlite:///{(REPO_ROOT / 'data' / 'agentcorp.db').as_posix()}"
+    )
+    agents_dir: Path = REPO_ROOT / "agents"
+    skills_dir: Path = REPO_ROOT / "skills"
+
+    cors_origins: list[str] = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+    log_level: str = "INFO"
+
+    # Phase 1 placeholder for local Fernet credential encryption.
+    encryption_key: str | None = None
+
+    @field_validator("agents_dir", mode="after")
+    @classmethod
+    def resolve_agents_dir(cls, value: Path) -> Path:
+        return _resolve_registry_path(value, "agents")
+
+    @field_validator("skills_dir", mode="after")
+    @classmethod
+    def resolve_skills_dir(cls, value: Path) -> Path:
+        return _resolve_registry_path(value, "skills")
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached singleton settings instance."""
+    return Settings()
