@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
+from app.core.network import NetworkManager
 from app.core.security import FernetCredentialEncryptor
 from app.db.models import AccountPool, PoolStrategy
 from app.db.session import build_engine, build_session_factory, init_db
@@ -57,12 +58,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await init_db(engine)
 
         master_key = runtime_settings.agentcorp_master_key or runtime_settings.encryption_key
+        network_manager = NetworkManager(runtime_settings.network_settings_file)
         encryptor = FernetCredentialEncryptor(
             secret_key=master_key,
             key_file=runtime_settings.master_key_file,
         )
         provider_registry = ProviderRegistry(
             timeout=runtime_settings.provider_timeout_seconds,
+            network_manager=network_manager,
         )
         pool_router = SmartPoolRouter(
             session_factory=session_factory,
@@ -75,6 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             session_factory=session_factory,
             encryptor=encryptor,
             pool_router=pool_router,
+            network_manager=network_manager,
         )
 
         loader = AgentLoader(
@@ -92,6 +96,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.engine = engine
         app.state.session_factory = session_factory
         app.state.agent_loader = loader
+        app.state.network_manager = network_manager
         app.state.encryptor = encryptor
         app.state.provider_registry = provider_registry
         app.state.pool_router = pool_router
