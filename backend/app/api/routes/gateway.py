@@ -26,6 +26,7 @@ async def gateway_complete(
     provider_request = ProviderRequest(
         messages=payload.messages,
         model=payload.model_override,
+        effort=payload.effort,
         temperature=payload.temperature,
         max_tokens=payload.max_tokens,
     )
