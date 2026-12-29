@@ -19,6 +19,28 @@ class SkillDefinition(BaseModel):
     tags: list[str] = Field(default_factory=list)
     content: str
     source_file: str
+    is_builtin: bool = False
+
+
+class SkillCreate(BaseModel):
+    """Payload to create a custom reusable engineering skill in `/skills`."""
+
+    slug: str = Field(..., min_length=2, max_length=49)
+    name: str = Field(..., min_length=1, max_length=150)
+    description: str = ""
+    version: str = "1.0.0"
+    tags: list[str] = Field(default_factory=list)
+    content: str = Field(..., min_length=1)
+
+
+class SkillUpdate(BaseModel):
+    """Payload to update an existing skill's frontmatter and Markdown content."""
+
+    name: str = Field(..., min_length=1, max_length=150)
+    description: str = ""
+    version: str = "1.0.0"
+    tags: list[str] = Field(default_factory=list)
+    content: str = Field(..., min_length=1)
 
 
 class AgentDefinition(BaseModel):
@@ -28,16 +50,53 @@ class AgentDefinition(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     role_title: str = Field(..., min_length=1, max_length=150)
     department: str = Field(..., min_length=1, max_length=120)
+    description: str = ""
     preferred_pool: str = Field(default="default", min_length=1, max_length=100)
     model_override: str | None = None
     skills: list[str] = Field(default_factory=list)
     allowed_tools: list[str] = Field(default_factory=list)
     system_prompt: str = Field(..., min_length=1)
     source_file: str
+    is_builtin: bool = False
     # Phase 2 persisted runtime binding fields
     target_pool_name: str = "default"
     enabled_skills: list[str] = Field(default_factory=list)
     max_steps: int = 6
+
+
+class AgentCreate(BaseModel):
+    """Payload to create a custom virtual employee file in `/agents` + runtime binding."""
+
+    slug: str = Field(..., min_length=2, max_length=49)
+    name: str = Field(..., min_length=1, max_length=120)
+    role_title: str = Field(..., min_length=1, max_length=150)
+    department: str = Field(default="Engineering", min_length=1, max_length=120)
+    description: str = ""
+    system_prompt: str = Field(..., min_length=1)
+    skills: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] = Field(
+        default_factory=lambda: ["read_file", "list_files", "search_code", "propose_file_change"]
+    )
+    preferred_pool: str = Field(default="default", min_length=1, max_length=100)
+    target_pool_name: str | None = Field(default=None, min_length=1, max_length=100)
+    model_override: str | None = Field(default=None, max_length=200)
+    max_steps: int = Field(default=6, ge=1, le=15)
+
+
+class AgentUpdate(BaseModel):
+    """Payload to update a virtual employee's YAML blueprint and optional runtime binding."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    role_title: str = Field(..., min_length=1, max_length=150)
+    department: str = Field(default="Engineering", min_length=1, max_length=120)
+    description: str = ""
+    system_prompt: str = Field(..., min_length=1)
+    skills: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] = Field(default_factory=list)
+    preferred_pool: str = Field(default="default", min_length=1, max_length=100)
+    target_pool_name: str | None = Field(default=None, min_length=1, max_length=100)
+    model_override: str | None = Field(default=None, max_length=200)
+    max_steps: int | None = Field(default=None, ge=1, le=15)
 
 
 class AgentBindingUpdate(BaseModel):
