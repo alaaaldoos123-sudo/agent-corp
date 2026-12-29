@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import AliasChoices, Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -45,10 +47,17 @@ class Settings(BaseSettings):
     agents_dir: Path = REPO_ROOT / "agents"
     skills_dir: Path = REPO_ROOT / "skills"
 
-    cors_origins: list[str] = [
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ]
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ],
+        validation_alias=AliasChoices("AGENTCORP_CORS_ORIGINS", "CORS_ORIGINS", "cors_origins"),
+    )
+    api_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("AGENTCORP_API_TOKEN", "API_TOKEN", "api_token"),
+    )
     log_level: str = "INFO"
 
     # Local encrypted credential vault configuration (Phase 1)
@@ -61,6 +70,22 @@ class Settings(BaseSettings):
     # Smart Pool Router runtime defaults
     default_cooldown_seconds: int = 60
     provider_timeout_seconds: float = 60.0
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, value: object) -> list[str]:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+            return [item.strip() for item in stripped.split(",") if item.strip()]
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        return ["http://localhost:5173", "http://127.0.0.1:5173"]
 
     @field_validator("agents_dir", mode="after")
     @classmethod

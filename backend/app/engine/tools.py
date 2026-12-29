@@ -330,6 +330,18 @@ def build_file_change_proposal(
     }
 
 
+def _assert_no_escaping_symlink_components(root_resolved: Path, candidate: Path) -> None:
+    """Re-verify every existing path component stays inside `root_resolved` (TOCTOU guard)."""
+    rel = candidate.relative_to(root_resolved)
+    cursor = root_resolved
+    for part in rel.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            resolved = cursor.resolve(strict=False)
+            if not resolved.is_relative_to(root_resolved):
+                raise SandboxSecurityError(f"Symlink escape blocked for '{rel.as_posix()}'.")
+
+
 def apply_proposal_to_disk(root: Path, relative_path: str, proposed_content: str) -> Path:
     """Re-validate sandbox and atomically write an approved FileChangeProposal to disk."""
     encoded = proposed_content.encode("utf-8")
@@ -338,16 +350,30 @@ def apply_proposal_to_disk(root: Path, relative_path: str, proposed_content: str
             f"Proposed content exceeds {MAX_WRITE_BYTES // 1024} KB limit."
         )
 
-    target = resolve_safe_path(root, relative_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    root_resolved = root.resolve()
+    target = resolve_safe_path(root_resolved, relative_path)
+    _assert_no_escaping_symlink_components(root_resolved, target.parent)
+    if target.is_symlink():
+        raise SandboxSecurityError(f"Refusing to write through symlink '{relative_path}'.")
 
-    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".agentcorp_tmp_")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Re-check immediately before temp file creation and atomic os.replace.
+    _assert_no_escaping_symlink_components(root_resolved, target.parent)
+    resolved_parent = target.parent.resolve()
+    if not resolved_parent.is_relative_to(root_resolved):
+        raise SandboxSecurityError(f"Parent directory escapes workspace root: '{relative_path}'.")
+    final_target = resolved_parent / target.name
+    if final_target.is_symlink():
+        raise SandboxSecurityError(f"Refusing to replace symlink '{relative_path}'.")
+
+    fd, tmp_name = tempfile.mkstemp(dir=str(resolved_parent), prefix=".agentcorp_tmp_")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(encoded)
-        os.replace(tmp_name, target)
+        _assert_no_escaping_symlink_components(root_resolved, final_target)
+        os.replace(tmp_name, final_target)
     except Exception:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
-    return target
+    return final_target

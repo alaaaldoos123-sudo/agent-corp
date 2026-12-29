@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import time
 from urllib.parse import urlparse, urlunparse
 
@@ -32,6 +34,66 @@ from app.schemas.account import (
 router = APIRouter(prefix="/accounts", tags=["accounts"])
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog"}
+_SECRET_SNIPPET_RE = re.compile(
+    r"(Bearer\s+[A-Za-z0-9._\-]+|sk-[A-Za-z0-9_\-]{8,}|AIza[0-9A-Za-z\-_]{12,})",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_discovery_error(message: str) -> str:
+    """Redact potential secret tokens and cap length on outbound discovery error strings."""
+    cleaned = _SECRET_SNIPPET_RE.sub("[REDACTED]", message.strip())
+    return cleaned[:260]
+
+
+def _validate_discovery_url(raw_url: str) -> str:
+    """Validate `base_url` against SSRF while keeping local WSL/Windows dev gateways allowed."""
+    parsed = urlparse(raw_url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only http:// and https:// gateway URLs are allowed.",
+        )
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Gateway URL must include a valid hostname.",
+        )
+
+    if hostname in _BLOCKED_METADATA_HOSTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Access to cloud metadata hosts is blocked.",
+        )
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Gateway URL contains an invalid port.",
+        ) from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Gateway URL port must be between 1 and 65535.",
+        )
+
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return raw_url.rstrip("/")
+
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Blocked gateway IP address: {hostname}.",
+        )
+    # Explicitly allow loopback (127.0.0.1/::1), RFC1918 private LAN (WSL/Windows host), and public.
+    return raw_url.rstrip("/")
 _DEFAULT_DISCOVERY_URLS: dict[ProviderType, str] = {
     ProviderType.GEMINI: "https://generativelanguage.googleapis.com/v1beta",
     ProviderType.OPENAI_COMPATIBLE: "https://api.openai.com/v1",
@@ -182,6 +244,7 @@ async def _fetch_models_once(
     url = f"{base_url.rstrip('/')}/models"
     kwargs = dict(client_kwargs)
     kwargs["timeout"] = 5.0
+    kwargs["follow_redirects"] = False
     if transport is not None:
         kwargs.pop("proxy", None)
         kwargs["transport"] = transport
@@ -190,18 +253,19 @@ async def _fetch_models_once(
         async with httpx.AsyncClient(**kwargs) as client:  # type: ignore[arg-type]
             response = await client.get(url, headers=headers)
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-        return False, [], f"Could not connect to {url}: {exc}", True
+        return False, [], _sanitize_discovery_error(f"Could not connect to {url}: {exc}"), True
     except httpx.RequestError as exc:
-        return False, [], f"Request failed for {url}: {exc}", False
+        return False, [], _sanitize_discovery_error(f"Request failed for {url}: {exc}"), False
 
     if response.status_code >= 400:
-        detail = response.text.strip()[:250] or f"HTTP {response.status_code}"
-        return False, [], f"HTTP {response.status_code} from {url}: {detail}", False
+        reason = response.reason_phrase or f"HTTP {response.status_code}"
+        detail = _sanitize_discovery_error(response.text or reason)
+        return False, [], f"HTTP {response.status_code} ({reason}): {detail}", False
 
     try:
         data = response.json()
-    except Exception as exc:
-        return False, [], f"Invalid JSON from {url}: {exc}", False
+    except Exception:
+        return False, [], f"Endpoint returned invalid JSON for {url}.", False
 
     return True, _extract_model_ids(provider, data), None, False
 
@@ -217,6 +281,8 @@ async def discover_models(
         if payload.base_url and payload.base_url.strip()
         else _DEFAULT_DISCOVERY_URLS.get(payload.provider, "https://api.openai.com/v1")
     ).rstrip("/")
+
+    raw_url = _validate_discovery_url(raw_url)
 
     network_manager: NetworkManager = request.app.state.network_manager
     client_kwargs = get_httpx_client_kwargs(network_manager.get_config())
@@ -238,7 +304,7 @@ async def discover_models(
         if (parsed.hostname or "").lower() in _LOCAL_HOSTS:
             windows_ip = detect_windows_host_ip()
             if windows_ip:
-                win_url = _rewrite_host(raw_url, windows_ip)
+                win_url = _validate_discovery_url(_rewrite_host(raw_url, windows_ip))
                 fb_ok, fb_models, fb_error, _ = await _fetch_models_once(
                     base_url=win_url,
                     provider=payload.provider,

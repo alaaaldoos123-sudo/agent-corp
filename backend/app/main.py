@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -153,12 +155,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    expected_token = (runtime_settings.api_token or "").strip()
+
+    @app.middleware("http")
+    async def optional_api_token_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if (
+            not expected_token
+            or request.method == "OPTIONS"
+            or not request.url.path.startswith("/api/v1/")
+            or request.url.path == "/api/v1/health"
+        ):
+            return await call_next(request)
+
+        provided = request.headers.get("X-AgentCorp-Token")
+        if not provided:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.lower().startswith("bearer "):
+                provided = auth_header[7:].strip()
+        if not provided:
+            provided = request.query_params.get("token")
+
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Invalid or missing API token."},
+            )
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=runtime_settings.cors_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "X-AgentCorp-Token", "Accept"],
     )
 
     app.include_router(api_router)
