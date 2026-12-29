@@ -141,6 +141,45 @@ export interface HealthResponse {
   timestamp: string;
 }
 
+export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+
+export interface ModelOptionRead {
+  id: string;
+  label: string;
+  family: string;
+  effort_levels: EffortLevel[];
+  default_effort: EffortLevel | null;
+  is_default: boolean;
+  badge: string | null;
+  source: string;
+}
+
+export interface PoolModelOptionRead extends ModelOptionRead {
+  available_accounts: number;
+  account_labels: string[];
+  plan_tiers: string[];
+}
+
+export interface PoolModelsResponse {
+  pool_name: string;
+  active_accounts: number;
+  synced_accounts: number;
+  models: PoolModelOptionRead[];
+}
+
+export interface AccountSyncResponse {
+  ok: boolean;
+  detail: string;
+  account: AccountRead;
+}
+
+export interface SyncAllResponse {
+  total: number;
+  succeeded: number;
+  failed: number;
+  results: AccountSyncResponse[];
+}
+
 export interface AgentDefinition {
   slug: string;
   name: string;
@@ -149,6 +188,7 @@ export interface AgentDefinition {
   description: string;
   preferred_pool: string;
   model_override: string | null;
+  effort_override: EffortLevel | null;
   skills: string[];
   allowed_tools: string[];
   system_prompt: string;
@@ -171,6 +211,7 @@ export interface AgentCreatePayload {
   preferred_pool?: string;
   target_pool_name?: string;
   model_override?: string | null;
+  effort_override?: EffortLevel | null;
   max_steps?: number;
 }
 
@@ -185,6 +226,7 @@ export interface AgentUpdatePayload {
   preferred_pool?: string;
   target_pool_name?: string;
   model_override?: string | null;
+  effort_override?: EffortLevel | null;
   max_steps?: number;
 }
 
@@ -286,6 +328,7 @@ export interface AnalyticsOverviewResponse {
 export interface AgentBindingUpdatePayload {
   target_pool_name?: string;
   model_override?: string | null;
+  effort_override?: EffortLevel | null;
   enabled_skills?: string[];
   max_steps?: number;
 }
@@ -294,6 +337,7 @@ export interface AgentBindingRead {
   agent_id: string;
   target_pool_name: string;
   model_override: string | null;
+  effort_override: EffortLevel | null;
   enabled_skills_json: string[];
   max_steps: number;
   updated_at: string;
@@ -506,6 +550,11 @@ export interface AccountRead {
   status: AccountStatus;
   cooldown_until: string | null;
   last_error?: string | null;
+  plan_tier?: string | null;
+  plan_source?: string | null;
+  available_models?: ModelOptionRead[];
+  usage_snapshot?: Record<string, unknown> | null;
+  models_synced_at?: string | null;
   max_concurrency: number;
   in_flight: number;
   last_used_at: string | null;
@@ -586,6 +635,7 @@ export interface GatewayCompletePayload {
   account_id?: string | null;
   messages: Array<{ role: "system" | "user" | "assistant" | "tool"; content: string }>;
   model_override?: string | null;
+  effort?: EffortLevel | null;
   temperature?: number | null;
   max_tokens?: number | null;
 }
@@ -948,4 +998,35 @@ export function fetchAnalyticsOverview(
 
 export function clearAnalyticsLogs(): Promise<{ deleted: number }> {
   return fetchJson<{ deleted: number }>("/analytics/logs", { method: "DELETE" });
+}
+
+export function syncAccountModels(accountId: string): Promise<AccountSyncResponse> {
+  return fetchJson<AccountSyncResponse>(`/accounts/${accountId}/sync-models`, {
+    method: "POST",
+  });
+}
+
+export function syncAllAccountModels(): Promise<SyncAllResponse> {
+  return fetchJson<SyncAllResponse>("/accounts/sync-all", {
+    method: "POST",
+  });
+}
+
+export function updateAccountPlanTier(
+  accountId: string,
+  planTier: string
+): Promise<AccountRead> {
+  return fetchJson<AccountRead>(`/accounts/${accountId}`, {
+    method: "PATCH",
+    body: { plan_tier: planTier },
+  });
+}
+
+export function fetchPoolModels(
+  poolName: string,
+  signal?: AbortSignal
+): Promise<PoolModelsResponse> {
+  return fetchJson<PoolModelsResponse>(`/pools/${encodeURIComponent(poolName)}/models`, {
+    signal,
+  });
 }

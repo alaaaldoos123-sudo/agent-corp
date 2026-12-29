@@ -515,12 +515,30 @@ export default function VirtualOfficeTab({ agents }: VirtualOfficeTabProps) {
                 <p className="mt-0.5 truncate text-[11px] text-slate-400">
                   {agent.role_title}
                 </p>
-                <code
-                  dir="ltr"
-                  className="mt-1.5 inline-block rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-indigo-300"
-                >
-                  {agent.target_pool_name}
-                </code>
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  <code
+                    dir="ltr"
+                    className="inline-block rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-indigo-300"
+                  >
+                    {agent.target_pool_name}
+                  </code>
+                  {agent.model_override && (
+                    <code
+                      dir="ltr"
+                      className="inline-block rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-emerald-300"
+                    >
+                      {agent.model_override}
+                    </code>
+                  )}
+                  {agent.effort_override && (
+                    <code
+                      dir="ltr"
+                      className="inline-block rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] text-violet-200"
+                    >
+                      {agent.effort_override}
+                    </code>
+                  )}
+                </div>
               </button>
             );
           })}

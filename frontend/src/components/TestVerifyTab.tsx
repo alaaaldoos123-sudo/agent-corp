@@ -1,13 +1,19 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   type AccountPoolRead,
   type AccountRead,
   ApiError,
+  type EffortLevel,
   type FailoverTraceEvent,
   type GatewayCompleteResponse,
+  type PoolModelsResponse,
+  fetchPoolModels,
   gatewayComplete,
+  syncAccountModels,
+  syncAllAccountModels,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import ModelEffortPicker from "./ModelEffortPicker";
 
 interface TestVerifyTabProps {
   pools: AccountPoolRead[];
@@ -33,9 +39,41 @@ export default function TestVerifyTab({
   const [selectedPool, setSelectedPool] = useState(pools[0]?.name ?? "default");
   const [selectedAccountId, setSelectedAccountId] = useState(accounts[0]?.id ?? "");
   const [prompt, setPrompt] = useState("Reply in one short sentence confirming you are online.");
-  const [modelOverride, setModelOverride] = useState("");
+  const [modelOverride, setModelOverride] = useState<string | null>(null);
+  const [effort, setEffort] = useState<EffortLevel | null>(null);
+  const [poolModels, setPoolModels] = useState<PoolModelsResponse | null>(null);
+  const [syncing, setSyncing] = useState(false);
   const [running, setRunning] = useState(false);
   const [entries, setEntries] = useState<TestEntry[]>([]);
+
+  const reloadPoolModels = useCallback(async (name: string) => {
+    try {
+      setPoolModels(await fetchPoolModels(name));
+    } catch {
+      setPoolModels(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (targetType === "pool" && selectedPool) {
+      void reloadPoolModels(selectedPool);
+    }
+  }, [targetType, selectedPool, reloadPoolModels]);
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      if (targetType === "account" && selectedAccountId) {
+        await syncAccountModels(selectedAccountId);
+      } else {
+        await syncAllAccountModels();
+        if (selectedPool) await reloadPoolModels(selectedPool);
+      }
+      await onAfterRun();
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   useEffect(() => {
     if (pools.length > 0 && !pools.some((p) => p.name === selectedPool)) {
@@ -66,7 +104,8 @@ export default function TestVerifyTab({
             pool_name: selectedPool || "default",
             account_id: targetType === "account" ? selectedAccountId : null,
             messages: [{ role: "user", content: messageText }],
-            model_override: modelOverride.trim() || null,
+            model_override: modelOverride?.trim() || null,
+            effort: effort ?? null,
           });
           return {
             index: idx + 1,
@@ -175,16 +214,27 @@ export default function TestVerifyTab({
             </label>
           )}
 
-          <label className="space-y-1 text-xs">
-            <span className="font-medium text-slate-300">Model Override (optional)</span>
-            <input
-              type="text"
-              value={modelOverride}
-              onChange={(e) => setModelOverride(e.target.value)}
-              placeholder="Leave blank to use account's default model"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+          <div className="space-y-1 text-xs">
+            <span className="font-medium text-slate-300">
+              {t("studio.model_override")} &amp; {t("models.effort")}
+            </span>
+            <ModelEffortPicker
+              models={
+                targetType === "account"
+                  ? accounts.find((a) => a.id === selectedAccountId)?.available_models ?? []
+                  : poolModels?.models ?? []
+              }
+              totalAccounts={targetType === "pool" ? poolModels?.active_accounts ?? 0 : 0}
+              selectedModel={modelOverride}
+              selectedEffort={effort}
+              onChange={(m, ef) => {
+                setModelOverride(m);
+                setEffort(ef);
+              }}
+              onSync={handleSync}
+              syncing={syncing}
             />
-          </label>
+          </div>
         </div>
 
         <label className="mt-4 block space-y-1 text-xs">
