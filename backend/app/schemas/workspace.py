@@ -1,4 +1,4 @@
-"""Pydantic v2 DTOs for Workspaces."""
+"""Pydantic v2 DTOs for Workspaces and allow-listed VerificationRuns."""
 
 from __future__ import annotations
 
@@ -38,3 +38,34 @@ class WorkspaceTreeResponse(BaseModel):
     workspace_id: str
     root_path: str
     tree: str
+
+
+class WorkspaceCheckInfo(BaseModel):
+    """Availability descriptor for one allow-listed verification check."""
+
+    check_id: str
+    label: str
+    command_display: str
+    available: bool
+    reason: str | None = None
+
+
+class VerificationRunCreate(BaseModel):
+    """Optional metadata submitted when triggering a workspace verification check."""
+
+    mission_id: str | None = None
+
+
+class VerificationRunRead(BaseModel):
+    """Serialized result of an executed allow-listed workspace check."""
+
+    id: str
+    workspace_id: str
+    mission_id: str | None = None
+    check_id: str
+    command_display: str
+    exit_code: int
+    stdout_excerpt: str
+    stderr_excerpt: str
+    duration_ms: float
+    created_at: datetime
