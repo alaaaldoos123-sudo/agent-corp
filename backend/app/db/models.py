@@ -585,3 +585,26 @@ class VerificationRun(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )
+
+
+class AccountUsageLog(Base):
+    """Lightweight routing telemetry row recorded on every SmartPoolRouter attempt."""
+
+    __tablename__ = "account_usage_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    account_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
+    account_label: Mapped[str] = mapped_column(String(120), nullable=False)
+    provider: Mapped[str] = mapped_column(String(50), nullable=False)
+    pool_name: Mapped[str | None] = mapped_column(String(100), index=True, nullable=True)
+    agent_id: Mapped[str | None] = mapped_column(String(100), index=True, nullable=True)
+    source: Mapped[str] = mapped_column(String(32), default="gateway", nullable=False)
+    model_used: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    latency_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    prompt_chars: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    response_chars: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_excerpt: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, index=True, nullable=False
+    )

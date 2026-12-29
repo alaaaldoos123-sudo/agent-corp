@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from app.api.routes import (
     accounts,
+    analytics,
     gateway,
     health,
     identities,
@@ -26,3 +27,4 @@ api_router.include_router(identities.router)
 api_router.include_router(network.router)
 api_router.include_router(workspaces.router)
 api_router.include_router(missions.router)
+api_router.include_router(analytics.router)

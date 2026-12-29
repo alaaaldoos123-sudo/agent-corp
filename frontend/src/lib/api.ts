@@ -146,15 +146,141 @@ export interface AgentDefinition {
   name: string;
   role_title: string;
   department: string;
+  description: string;
   preferred_pool: string;
   model_override: string | null;
   skills: string[];
   allowed_tools: string[];
   system_prompt: string;
   source_file: string;
+  is_builtin: boolean;
   target_pool_name: string;
   enabled_skills: string[];
   max_steps: number;
+}
+
+export interface AgentCreatePayload {
+  slug: string;
+  name: string;
+  role_title: string;
+  department: string;
+  description?: string;
+  system_prompt: string;
+  skills: string[];
+  allowed_tools?: string[];
+  preferred_pool?: string;
+  target_pool_name?: string;
+  model_override?: string | null;
+  max_steps?: number;
+}
+
+export interface AgentUpdatePayload {
+  name: string;
+  role_title: string;
+  department: string;
+  description?: string;
+  system_prompt: string;
+  skills: string[];
+  allowed_tools?: string[];
+  preferred_pool?: string;
+  target_pool_name?: string;
+  model_override?: string | null;
+  max_steps?: number;
+}
+
+export interface SkillCreatePayload {
+  slug: string;
+  name: string;
+  description?: string;
+  version?: string;
+  tags?: string[];
+  content: string;
+}
+
+export interface SkillUpdatePayload {
+  name: string;
+  description?: string;
+  version?: string;
+  tags?: string[];
+  content: string;
+}
+
+export type AnalyticsWindow = "24h" | "7d" | "all";
+
+export interface AnalyticsSummary {
+  total_requests: number;
+  success_count: number;
+  failure_count: number;
+  failover_count: number;
+  success_rate_pct: number;
+  avg_latency_ms: number;
+  total_prompt_chars: number;
+  total_response_chars: number;
+  active_accounts: number;
+  cooldown_accounts: number;
+  expired_accounts: number;
+}
+
+export interface AccountAnalyticsItem {
+  account_id: string | null;
+  account_label: string;
+  provider: string;
+  status: string;
+  total_requests: number;
+  success_count: number;
+  failure_count: number;
+  load_share_pct: number;
+  avg_latency_ms: number;
+  last_used_at: string | null;
+}
+
+export interface PoolAccountShare {
+  account_label: string;
+  requests: number;
+  share_pct: number;
+}
+
+export interface PoolAnalyticsItem {
+  pool_name: string;
+  total_requests: number;
+  success_count: number;
+  failover_count: number;
+  avg_latency_ms: number;
+  accounts_breakdown: PoolAccountShare[];
+}
+
+export interface AgentAnalyticsItem {
+  agent_id: string;
+  total_requests: number;
+  success_count: number;
+  failure_count: number;
+  avg_latency_ms: number;
+}
+
+export interface UsageEventRead {
+  id: string;
+  account_id: string | null;
+  account_label: string;
+  provider: string;
+  pool_name: string | null;
+  agent_id: string | null;
+  source: string;
+  model_used: string | null;
+  outcome: string;
+  latency_ms: number;
+  prompt_chars: number;
+  response_chars: number;
+  error_excerpt: string | null;
+  created_at: string;
+}
+
+export interface AnalyticsOverviewResponse {
+  window: AnalyticsWindow;
+  summary: AnalyticsSummary;
+  by_account: AccountAnalyticsItem[];
+  by_pool: PoolAnalyticsItem[];
+  by_agent: AgentAnalyticsItem[];
+  recent_events: UsageEventRead[];
 }
 
 export interface AgentBindingUpdatePayload {
@@ -361,6 +487,7 @@ export interface SkillDefinition {
   tags: string[];
   content: string;
   source_file: string;
+  is_builtin: boolean;
 }
 
 export interface SkillListResponse {
@@ -778,4 +905,47 @@ export function runWorkspaceCheck(
 
 export function getMissionStreamUrl(missionId: string): string {
   return `${API_BASE}/missions/${missionId}/stream`;
+}
+
+export function createAgent(payload: AgentCreatePayload): Promise<AgentDefinition> {
+  return fetchJson<AgentDefinition>("/agents", { method: "POST", body: payload });
+}
+
+export function updateAgent(
+  agentId: string,
+  payload: AgentUpdatePayload
+): Promise<AgentDefinition> {
+  return fetchJson<AgentDefinition>(`/agents/${agentId}`, { method: "PUT", body: payload });
+}
+
+export function deleteAgent(agentId: string): Promise<void> {
+  return fetchJson<void>(`/agents/${agentId}`, { method: "DELETE" });
+}
+
+export function createSkill(payload: SkillCreatePayload): Promise<SkillDefinition> {
+  return fetchJson<SkillDefinition>("/skills", { method: "POST", body: payload });
+}
+
+export function updateSkill(
+  skillId: string,
+  payload: SkillUpdatePayload
+): Promise<SkillDefinition> {
+  return fetchJson<SkillDefinition>(`/skills/${skillId}`, { method: "PUT", body: payload });
+}
+
+export function deleteSkill(skillId: string): Promise<void> {
+  return fetchJson<void>(`/skills/${skillId}`, { method: "DELETE" });
+}
+
+export function fetchAnalyticsOverview(
+  window: AnalyticsWindow = "24h",
+  signal?: AbortSignal
+): Promise<AnalyticsOverviewResponse> {
+  return fetchJson<AnalyticsOverviewResponse>(`/analytics/overview?window=${window}`, {
+    signal,
+  });
+}
+
+export function clearAnalyticsLogs(): Promise<{ deleted: number }> {
+  return fetchJson<{ deleted: number }>("/analytics/logs", { method: "DELETE" });
 }

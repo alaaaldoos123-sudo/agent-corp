@@ -11,6 +11,7 @@ import yaml
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.studio import BUILTIN_AGENT_SLUGS, BUILTIN_SKILL_SLUGS
 from app.db.models import AgentProfile, AgentSource
 from app.schemas.agent import AgentDefinition, SkillDefinition
 
@@ -80,6 +81,7 @@ class AgentLoader:
                 tags=[str(tag) for tag in metadata.get("tags", [])],
                 content=body,
                 source_file=path.name,
+                is_builtin=slug in BUILTIN_SKILL_SLUGS,
             )
             skills.append(skill)
         return skills
@@ -110,12 +112,14 @@ class AgentLoader:
                 name=payload["name"],
                 role_title=payload["role_title"],
                 department=payload["department"],
+                description=str(payload.get("description") or ""),
                 preferred_pool=payload.get("preferred_pool", "default"),
                 model_override=payload.get("model_override"),
                 skills=[str(item) for item in payload.get("skills", [])],
                 allowed_tools=[str(item) for item in payload.get("allowed_tools", [])],
                 system_prompt=payload["system_prompt"].strip(),
                 source_file=path.name,
+                is_builtin=slug in BUILTIN_AGENT_SLUGS,
             )
             agents.append(agent)
         return agents

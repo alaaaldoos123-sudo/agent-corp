@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import CompanyBlueprintTab from "./components/CompanyBlueprintTab";
+import AnalyticsTab from "./components/AnalyticsTab";
+import CompanyStudioTab from "./components/CompanyStudioTab";
 import ConnectionsTab from "./components/ConnectionsTab";
 import NetworkStatusMenu from "./components/NetworkStatusMenu";
 import TestVerifyTab from "./components/TestVerifyTab";
@@ -24,7 +25,7 @@ import {
 } from "./lib/api";
 import { useI18n } from "./lib/i18n";
 
-type ActiveTab = "office" | "connections" | "test" | "blueprint";
+type ActiveTab = "office" | "studio" | "analytics" | "connections" | "test";
 
 export default function App() {
   const { lang, setLang, t } = useI18n();
@@ -98,9 +99,10 @@ export default function App() {
 
   const tabs: Array<{ id: ActiveTab; label: string }> = [
     { id: "office", label: t("nav.office") },
+    { id: "studio", label: t("nav.studio") },
+    { id: "analytics", label: t("nav.analytics") },
     { id: "connections", label: `${t("nav.connections")} (${activeAccountsCount})` },
     { id: "test", label: t("nav.test") },
-    { id: "blueprint", label: t("nav.blueprint") },
   ];
 
   return (
@@ -240,6 +242,17 @@ export default function App() {
 
         {activeTab === "office" ? (
           <VirtualOfficeTab agents={agents} />
+        ) : activeTab === "studio" ? (
+          <CompanyStudioTab
+            agents={agents}
+            skills={skills}
+            pools={pools}
+            onSaved={async () => {
+              await loadSnapshot();
+            }}
+          />
+        ) : activeTab === "analytics" ? (
+          <AnalyticsTab />
         ) : activeTab === "connections" ? (
           <ConnectionsTab
             accounts={accounts}
@@ -251,20 +264,11 @@ export default function App() {
             }}
             onOpenNetworkSettings={() => setNetworkMenuOpen(true)}
           />
-        ) : activeTab === "test" ? (
+        ) : (
           <TestVerifyTab
             pools={pools}
             accounts={accounts}
             onAfterRun={async () => {
-              await loadSnapshot();
-            }}
-          />
-        ) : (
-          <CompanyBlueprintTab
-            agents={agents}
-            skills={skills}
-            pools={pools}
-            onSaved={async () => {
               await loadSnapshot();
             }}
           />

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections import Counter
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -41,6 +42,7 @@ from app.schemas.mission import (
 )
 
 router = APIRouter(tags=["missions"])
+logger = logging.getLogger(__name__)
 
 TERMINAL_STATUSES = frozenset({"completed", "partial", "failed", "cancelled"})
 SSE_HEARTBEAT_SECONDS = 15.0
@@ -452,8 +454,17 @@ async def batch_apply_proposals(
                 prop.relative_path,
                 prop.proposed_content,
             )
-        except (SandboxSecurityError, OSError) as exc:
+        except SandboxSecurityError as exc:
             errors.append({"proposal_id": pid, "error": str(exc)})
+            continue
+        except OSError:
+            logger.exception("Failed applying proposal %s to disk.", pid)
+            errors.append(
+                {
+                    "proposal_id": pid,
+                    "error": "Failed to write file change to workspace disk.",
+                }
+            )
             continue
 
         prop.status = "applied"
@@ -512,9 +523,10 @@ async def apply_proposal(
     except SandboxSecurityError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except OSError as exc:
+        logger.exception("Failed applying proposal %s to disk.", proposal_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed writing proposal to disk: {exc}",
+            detail="Failed to write file change to workspace disk.",
         ) from exc
 
     proposal.status = "applied"

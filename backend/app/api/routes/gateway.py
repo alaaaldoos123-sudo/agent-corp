@@ -32,9 +32,17 @@ async def gateway_complete(
 
     try:
         if payload.account_id:
-            routed = await pool_router.complete_for_account(payload.account_id, provider_request)
+            routed = await pool_router.complete_for_account(
+                payload.account_id,
+                provider_request,
+                source="test_verify",
+            )
         else:
-            routed = await pool_router.complete(payload.pool_name, provider_request)
+            routed = await pool_router.complete(
+                payload.pool_name,
+                provider_request,
+                source="test_verify",
+            )
     except PoolNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
