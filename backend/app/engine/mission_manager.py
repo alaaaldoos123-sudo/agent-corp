@@ -469,6 +469,8 @@ class MissionManager:
             routed = await self._pool_router.complete(
                 planner_pool,
                 ProviderRequest(messages=retry_messages, model=planner_model),
+                agent_id=planner_slug,
+                source="orchestrator",
             )
             retry_text = routed.response.content.strip()
             async with self._session_factory() as session:

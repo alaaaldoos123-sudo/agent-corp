@@ -20,6 +20,7 @@ from app.db.models import (
     AccountPool,
     AccountPoolMember,
     AccountStatus,
+    AccountUsageLog,
     PoolStrategy,
     utc_now,
 )
@@ -394,13 +395,56 @@ class SmartPoolRouter(BasePoolRouter):
 
         return await provider.detailed_health_check()
 
+    async def _record_usage(
+        self,
+        *,
+        account_id: str | None,
+        account_label: str,
+        provider: str,
+        pool_name: str | None,
+        agent_id: str | None,
+        source: str,
+        model_used: str | None,
+        outcome: str,
+        latency_ms: float,
+        prompt_chars: int,
+        response_chars: int,
+        error_excerpt: str | None = None,
+    ) -> None:
+        """Best-effort usage telemetry insert; never fails or disrupts real routing."""
+        try:
+            async with self._session_factory() as session:
+                session.add(
+                    AccountUsageLog(
+                        account_id=account_id,
+                        account_label=account_label,
+                        provider=provider,
+                        pool_name=pool_name,
+                        agent_id=agent_id,
+                        source=source,
+                        model_used=model_used,
+                        outcome=outcome,
+                        latency_ms=round(max(0.0, latency_ms), 2),
+                        prompt_chars=max(0, prompt_chars),
+                        response_chars=max(0, response_chars),
+                        error_excerpt=_truncate_error(error_excerpt),
+                    )
+                )
+                await session.commit()
+        except Exception:
+            logger.debug("Failed recording AccountUsageLog (ignored).", exc_info=True)
+
     async def complete_for_account(
         self,
         account_id: str,
         request: ProviderRequest,
+        *,
+        agent_id: str | None = None,
+        source: str = "gateway",
     ) -> RoutedResponse:
         """Run a completion request directly against one specific Account."""
         start_total = time.perf_counter()
+        prompt_chars = sum(len(m.content) for m in request.messages)
         async with self._session_factory() as session:
             account = await session.get(Account, account_id)
             if account is None:
@@ -411,6 +455,7 @@ class SmartPoolRouter(BasePoolRouter):
                 )
             credentials = self._decrypt_credentials(account.encrypted_credentials)
             label = account.label
+            prov_name = account.provider.value
             max_conc = max(1, account.max_concurrency)
 
         async with self._state_lock:
@@ -422,19 +467,78 @@ class SmartPoolRouter(BasePoolRouter):
                 provider = self._registry.create(account, credentials)
                 response = await provider.generate(request)
         except ProviderRateLimitError as exc:
+            elapsed_ms = round((time.perf_counter() - start_total) * 1000, 2)
             await self._persist_cooldown(account_id, exc.retry_after or 30.0, exc.message)
+            await self._record_usage(
+                account_id=account_id,
+                account_label=label,
+                provider=prov_name,
+                pool_name="direct-account",
+                agent_id=agent_id,
+                source=source,
+                model_used=request.model,
+                outcome="rate_limited",
+                latency_ms=elapsed_ms,
+                prompt_chars=prompt_chars,
+                response_chars=0,
+                error_excerpt=exc.message,
+            )
             raise
         except ProviderAuthError as exc:
+            elapsed_ms = round((time.perf_counter() - start_total) * 1000, 2)
             await self._persist_expired(account_id, exc.message)
+            await self._record_usage(
+                account_id=account_id,
+                account_label=label,
+                provider=prov_name,
+                pool_name="direct-account",
+                agent_id=agent_id,
+                source=source,
+                model_used=request.model,
+                outcome="auth_expired",
+                latency_ms=elapsed_ms,
+                prompt_chars=prompt_chars,
+                response_chars=0,
+                error_excerpt=exc.message,
+            )
             raise
         except ProviderError as exc:
+            elapsed_ms = round((time.perf_counter() - start_total) * 1000, 2)
             await self._persist_last_error(account_id, exc.message)
+            outcome = "timeout" if "timed out" in exc.message.lower() else "error"
+            await self._record_usage(
+                account_id=account_id,
+                account_label=label,
+                provider=prov_name,
+                pool_name="direct-account",
+                agent_id=agent_id,
+                source=source,
+                model_used=request.model,
+                outcome=outcome,
+                latency_ms=elapsed_ms,
+                prompt_chars=prompt_chars,
+                response_chars=0,
+                error_excerpt=exc.message,
+            )
             raise
         finally:
             await self.release_account(account_id)
 
         await self._mark_account_used(account_id)
         elapsed_ms = round((time.perf_counter() - start_total) * 1000, 2)
+        await self._record_usage(
+            account_id=account_id,
+            account_label=label,
+            provider=prov_name,
+            pool_name="direct-account",
+            agent_id=agent_id,
+            source=source,
+            model_used=response.model,
+            outcome="success",
+            latency_ms=elapsed_ms,
+            prompt_chars=prompt_chars,
+            response_chars=len(response.content),
+        )
         return RoutedResponse(
             response=response,
             used_account_id=account_id,
@@ -450,9 +554,13 @@ class SmartPoolRouter(BasePoolRouter):
         pool_name: str,
         request: ProviderRequest,
         strategy_override: PoolStrategy | None = None,
+        *,
+        agent_id: str | None = None,
+        source: str = "gateway",
     ) -> RoutedResponse:
         """Execute a completion request with concurrency queuing, failover, and fallback."""
         start_total = time.perf_counter()
+        prompt_chars = sum(len(m.content) for m in request.messages)
         trace: list[FailoverTraceEvent] = []
         visited_pools: set[str] = set()
         current_pool_name: str | None = pool_name
@@ -502,11 +610,13 @@ class SmartPoolRouter(BasePoolRouter):
                     semaphore = self._get_semaphore(slot.account_id, slot.max_concurrency)
 
                 attempts += 1
+                attempt_start = time.perf_counter()
                 try:
                     async with semaphore:
                         provider = self._registry.create(slot.account_obj, slot.credentials)
                         response = await provider.generate(request)
                 except ProviderRateLimitError as exc:
+                    attempt_ms = round((time.perf_counter() - attempt_start) * 1000, 2)
                     attempted_ids.add(slot.account_id)
                     base_cooldown = (
                         exc.retry_after
@@ -516,6 +626,20 @@ class SmartPoolRouter(BasePoolRouter):
                     jitter = random.uniform(0.25, min(5.0, max(1.0, base_cooldown * 0.15)))
                     total_cooldown = base_cooldown + jitter
                     await self._persist_cooldown(slot.account_id, total_cooldown, exc.message)
+                    await self._record_usage(
+                        account_id=slot.account_id,
+                        account_label=slot.label,
+                        provider=slot.provider,
+                        pool_name=snapshot.name,
+                        agent_id=agent_id,
+                        source=source,
+                        model_used=request.model,
+                        outcome="rate_limited",
+                        latency_ms=attempt_ms,
+                        prompt_chars=prompt_chars,
+                        response_chars=0,
+                        error_excerpt=exc.message,
+                    )
                     trace.append(
                         FailoverTraceEvent(
                             pool_name=snapshot.name,
@@ -536,8 +660,23 @@ class SmartPoolRouter(BasePoolRouter):
                     )
                     continue
                 except ProviderAuthError as exc:
+                    attempt_ms = round((time.perf_counter() - attempt_start) * 1000, 2)
                     attempted_ids.add(slot.account_id)
                     await self._persist_expired(slot.account_id, exc.message)
+                    await self._record_usage(
+                        account_id=slot.account_id,
+                        account_label=slot.label,
+                        provider=slot.provider,
+                        pool_name=snapshot.name,
+                        agent_id=agent_id,
+                        source=source,
+                        model_used=request.model,
+                        outcome="auth_expired",
+                        latency_ms=attempt_ms,
+                        prompt_chars=prompt_chars,
+                        response_chars=0,
+                        error_excerpt=exc.message,
+                    )
                     trace.append(
                         FailoverTraceEvent(
                             pool_name=snapshot.name,
@@ -554,7 +693,23 @@ class SmartPoolRouter(BasePoolRouter):
                     )
                     continue
                 except ProviderTransientError as exc:
+                    attempt_ms = round((time.perf_counter() - attempt_start) * 1000, 2)
                     await self._persist_last_error(slot.account_id, exc.message)
+                    outcome = "timeout" if "timed out" in exc.message.lower() else "error"
+                    await self._record_usage(
+                        account_id=slot.account_id,
+                        account_label=slot.label,
+                        provider=slot.provider,
+                        pool_name=snapshot.name,
+                        agent_id=agent_id,
+                        source=source,
+                        model_used=request.model,
+                        outcome=outcome,
+                        latency_ms=attempt_ms,
+                        prompt_chars=prompt_chars,
+                        response_chars=0,
+                        error_excerpt=exc.message,
+                    )
                     other_available = any(
                         cand.account_id not in attempted_ids and cand.account_id != slot.account_id
                         for cand in snapshot.candidates
@@ -585,7 +740,22 @@ class SmartPoolRouter(BasePoolRouter):
                         )
                     continue
                 except ProviderError as exc:
+                    attempt_ms = round((time.perf_counter() - attempt_start) * 1000, 2)
                     await self._persist_last_error(slot.account_id, exc.message)
+                    await self._record_usage(
+                        account_id=slot.account_id,
+                        account_label=slot.label,
+                        provider=slot.provider,
+                        pool_name=snapshot.name,
+                        agent_id=agent_id,
+                        source=source,
+                        model_used=request.model,
+                        outcome="error",
+                        latency_ms=attempt_ms,
+                        prompt_chars=prompt_chars,
+                        response_chars=0,
+                        error_excerpt=exc.message,
+                    )
                     attempted_ids.add(slot.account_id)
                     trace.append(
                         FailoverTraceEvent(
@@ -599,7 +769,21 @@ class SmartPoolRouter(BasePoolRouter):
                     )
                     continue
                 else:
+                    attempt_ms = round((time.perf_counter() - attempt_start) * 1000, 2)
                     await self._mark_account_used(slot.account_id)
+                    await self._record_usage(
+                        account_id=slot.account_id,
+                        account_label=slot.label,
+                        provider=slot.provider,
+                        pool_name=snapshot.name,
+                        agent_id=agent_id,
+                        source=source,
+                        model_used=response.model,
+                        outcome="success",
+                        latency_ms=attempt_ms,
+                        prompt_chars=prompt_chars,
+                        response_chars=len(response.content),
+                    )
                     elapsed_ms = round((time.perf_counter() - start_total) * 1000, 2)
                     return RoutedResponse(
                         response=response,
