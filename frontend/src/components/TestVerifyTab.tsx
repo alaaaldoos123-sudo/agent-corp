@@ -7,6 +7,7 @@ import {
   type GatewayCompleteResponse,
   gatewayComplete,
 } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 
 interface TestVerifyTabProps {
   pools: AccountPoolRead[];
@@ -27,6 +28,7 @@ export default function TestVerifyTab({
   accounts,
   onAfterRun,
 }: TestVerifyTabProps) {
+  const { t } = useI18n();
   const [targetType, setTargetType] = useState<"pool" | "account">("pool");
   const [selectedPool, setSelectedPool] = useState(pools[0]?.name ?? "default");
   const [selectedAccountId, setSelectedAccountId] = useState(accounts[0]?.id ?? "");
@@ -105,11 +107,8 @@ export default function TestVerifyTab({
       <section className="rounded-2xl border border-slate-800 bg-slate-900/75 p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h2 className="text-lg font-semibold text-white">Test &amp; Verify</h2>
-            <p className="mt-1 text-sm text-slate-400">
-              Send a quick message to any specific account or an entire pool to verify real
-              responses, latency, and automatic failover.
-            </p>
+            <h2 className="text-lg font-semibold text-white">{t("test.title")}</h2>
+            <p className="mt-1 text-sm text-slate-400">{t("test.subtitle")}</p>
           </div>
           <div className="inline-flex rounded-lg bg-slate-950 p-1 ring-1 ring-inset ring-slate-800">
             <button

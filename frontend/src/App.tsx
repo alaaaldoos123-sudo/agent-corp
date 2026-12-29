@@ -22,10 +22,12 @@ import {
   fetchPools,
   fetchSkills,
 } from "./lib/api";
+import { useI18n } from "./lib/i18n";
 
 type ActiveTab = "office" | "connections" | "test" | "blueprint";
 
 export default function App() {
+  const { lang, setLang, t } = useI18n();
   const [activeTab, setActiveTab] = useState<ActiveTab>("office");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatusResponse | null>(null);
@@ -95,10 +97,10 @@ export default function App() {
   const activeAccountsCount = accounts.filter((a) => a.status === "active").length;
 
   const tabs: Array<{ id: ActiveTab; label: string }> = [
-    { id: "office", label: "Virtual Office" },
-    { id: "connections", label: `Connections (${activeAccountsCount})` },
-    { id: "test", label: "Test & Verify" },
-    { id: "blueprint", label: "Company Blueprint" },
+    { id: "office", label: t("nav.office") },
+    { id: "connections", label: `${t("nav.connections")} (${activeAccountsCount})` },
+    { id: "test", label: t("nav.test") },
+    { id: "blueprint", label: t("nav.blueprint") },
   ];
 
   return (
@@ -113,13 +115,41 @@ export default function App() {
               <h1 className="text-lg font-semibold tracking-tight text-white">
                 AgentCorp
               </h1>
-              <p className="text-xs text-slate-400">
-                Virtual AI Software Company · Local-First Orchestrator
-              </p>
+              <p className="text-xs text-slate-400">{t("app.subtitle")}</p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <div
+              dir="ltr"
+              role="group"
+              aria-label="Language switcher"
+              className="inline-flex rounded-lg bg-slate-900 p-0.5 ring-1 ring-inset ring-slate-700"
+            >
+              <button
+                type="button"
+                onClick={() => setLang("en")}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                  lang === "en"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => setLang("ar")}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                  lang === "ar"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                عربي
+              </button>
+            </div>
+
             <NetworkStatusMenu
               status={networkStatus}
               isOpen={networkMenuOpen}
@@ -149,10 +179,10 @@ export default function App() {
                 }`}
               />
               {loading
-                ? "Connecting…"
+                ? t("app.connecting")
                 : isHealthy
-                  ? `Backend Online · ${activeAccountsCount} Active`
-                  : "Backend Offline"}
+                  ? `${t("app.online")} · ${activeAccountsCount} ${t("app.active")}`
+                  : t("app.offline")}
             </div>
 
             <button
@@ -164,7 +194,7 @@ export default function App() {
               disabled={loading}
               className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 ring-1 ring-inset ring-slate-700 transition hover:bg-slate-700 disabled:opacity-50"
             >
-              Refresh
+              {t("app.refresh")}
             </button>
           </div>
         </div>
@@ -199,7 +229,7 @@ export default function App() {
             role="alert"
             className="rounded-2xl border border-rose-500/30 bg-rose-950/30 p-5 text-sm text-rose-100"
           >
-            <h2 className="font-semibold text-rose-200">Backend unavailable</h2>
+            <h2 className="font-semibold text-rose-200">{t("app.backend_unavailable")}</h2>
             <p className="mt-1 text-rose-200/80">{error}</p>
             <pre className="mt-3 overflow-x-auto rounded-lg bg-slate-950/80 px-3 py-2 font-mono text-xs text-indigo-300 ring-1 ring-inset ring-slate-800">
               cd backend &amp;&amp; .venv/bin/uvicorn app.main:app --reload --host

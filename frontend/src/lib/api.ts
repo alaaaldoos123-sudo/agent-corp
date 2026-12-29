@@ -174,6 +174,55 @@ export interface AgentBindingRead {
 }
 
 export type MissionMode = "read_only" | "safe_review";
+export type ExecutionStrategy = "direct_parallel" | "orchestrated";
+
+export interface DelegatedTaskRead {
+  agent_id: string;
+  title: string;
+  task_prompt: string;
+  focus_files: string[];
+}
+
+export interface DelegationPlanRead {
+  overview: string;
+  tasks: DelegatedTaskRead[];
+  used_fallback: boolean;
+}
+
+export interface MissionThreadItem {
+  id: string;
+  iteration_number: number;
+  prompt: string;
+  status: "queued" | "running" | "completed" | "partial" | "failed" | "cancelled";
+  execution_strategy: ExecutionStrategy;
+  created_at: string;
+}
+
+export interface WorkspaceCheckInfo {
+  check_id: string;
+  label: string;
+  command_display: string;
+  available: boolean;
+  reason: string | null;
+}
+
+export interface VerificationRunRead {
+  id: string;
+  workspace_id: string;
+  mission_id: string | null;
+  check_id: string;
+  command_display: string;
+  exit_code: number;
+  stdout_excerpt: string;
+  stderr_excerpt: string;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface BatchApplyResponse {
+  applied: FileChangeProposalRead[];
+  errors: Array<{ proposal_id: string; error: string }>;
+}
 
 export interface WorkspaceRead {
   id: string;
@@ -216,6 +265,7 @@ export interface RunStepRead {
 export interface FileChangeProposalRead {
   id: string;
   run_id: string;
+  agent_id: string | null;
   workspace_id: string;
   relative_path: string;
   action: "create" | "modify";
@@ -232,6 +282,8 @@ export interface AgentRunRead {
   mission_id: string;
   agent_id: string;
   pool_name: string;
+  role_stage: "lead_plan" | "specialist" | "lead_synthesis";
+  assigned_task: string | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   final_output: string | null;
   error_message: string | null;
@@ -250,6 +302,10 @@ export interface MissionSummaryRead {
   prompt: string;
   mode: MissionMode;
   status: "queued" | "running" | "completed" | "partial" | "failed" | "cancelled";
+  execution_strategy: ExecutionStrategy;
+  orchestration_phase: "planning" | "running_specialists" | "synthesizing" | "done" | null;
+  parent_mission_id: string | null;
+  iteration_number: number;
   run_count: number;
   completed_runs: number;
   pending_proposals: number;
@@ -263,6 +319,14 @@ export interface MissionDetailRead {
   prompt: string;
   mode: MissionMode;
   status: "queued" | "running" | "completed" | "partial" | "failed" | "cancelled";
+  execution_strategy: ExecutionStrategy;
+  orchestration_phase: "planning" | "running_specialists" | "synthesizing" | "done" | null;
+  delegation_plan: DelegationPlanRead | null;
+  executive_summary: string | null;
+  parent_mission_id: string | null;
+  iteration_number: number;
+  conflicting_paths: string[];
+  thread_missions: MissionThreadItem[];
   created_at: string;
   completed_at: string | null;
   runs: AgentRunRead[];
@@ -274,6 +338,14 @@ export interface MissionCreatePayload {
   prompt: string;
   agent_ids: string[];
   mode: MissionMode;
+  execution_strategy?: ExecutionStrategy;
+}
+
+export interface MissionFollowUpPayload {
+  prompt: string;
+  mode?: MissionMode | null;
+  execution_strategy?: ExecutionStrategy | null;
+  agent_ids?: string[] | null;
 }
 
 export interface AgentListResponse {
@@ -666,4 +738,43 @@ export function rejectProposal(proposalId: string): Promise<FileChangeProposalRe
   return fetchJson<FileChangeProposalRead>(`/proposals/${proposalId}/reject`, {
     method: "POST",
   });
+}
+
+export function followUpMission(
+  missionId: string,
+  payload: MissionFollowUpPayload
+): Promise<MissionDetailRead> {
+  return fetchJson<MissionDetailRead>(`/missions/${missionId}/follow-up`, {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function batchApplyProposals(
+  missionId: string,
+  proposalIds: string[]
+): Promise<BatchApplyResponse> {
+  return fetchJson<BatchApplyResponse>(`/missions/${missionId}/proposals/batch-apply`, {
+    method: "POST",
+    body: { proposal_ids: proposalIds },
+  });
+}
+
+export function fetchWorkspaceChecks(workspaceId: string): Promise<WorkspaceCheckInfo[]> {
+  return fetchJson<WorkspaceCheckInfo[]>(`/workspaces/${workspaceId}/checks`);
+}
+
+export function runWorkspaceCheck(
+  workspaceId: string,
+  checkId: string,
+  missionId?: string | null
+): Promise<VerificationRunRead> {
+  return fetchJson<VerificationRunRead>(`/workspaces/${workspaceId}/checks/${checkId}`, {
+    method: "POST",
+    body: { mission_id: missionId ?? null },
+  });
+}
+
+export function getMissionStreamUrl(missionId: string): string {
+  return `${API_BASE}/missions/${missionId}/stream`;
 }
