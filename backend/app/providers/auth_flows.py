@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import errno
 import fcntl
+import json
 import logging
 import os
 import pty
@@ -36,6 +37,7 @@ from app.db.models import (
     PoolStrategy,
     utc_now,
 )
+from app.providers.model_sync import sync_account_capabilities
 from app.providers.presets import (
     SERVICE_PRESETS,
     ServiceName,
@@ -600,4 +602,43 @@ class LoginSessionManager:
             max_conc = account.max_concurrency
 
         self._pool_router.sync_account_limit(account_id, max_conc)
+        # Trigger best-effort non-blocking model/plan sync right after login succeeds.
+        try:
+            net_cfg = (
+                self._network_manager.get_config()
+                if self._network_manager is not None
+                else NetworkConfig(mode="direct")
+            )
+            asyncio.create_task(
+                self._best_effort_post_login_sync(account_id, creds_payload, net_cfg)
+            )
+        except RuntimeError:
+            pass
         return account_id
+
+    async def _best_effort_post_login_sync(
+        self,
+        account_id: str,
+        creds_payload: dict[str, object],
+        net_cfg: NetworkConfig,
+    ) -> None:
+        try:
+            async with self._session_factory() as db:
+                acc = await db.get(Account, account_id)
+                if acc is None:
+                    return
+                res = await sync_account_capabilities(
+                    acc,
+                    dict(creds_payload),
+                    network_config=net_cfg,
+                )
+                acc.plan_tier = res.plan_tier
+                acc.plan_source = res.plan_source
+                acc.available_models_json = json.dumps([m.model_dump() for m in res.models])
+                acc.usage_snapshot_json = (
+                    json.dumps(res.usage_snapshot) if res.usage_snapshot else None
+                )
+                acc.models_synced_at = utc_now()
+                await db.commit()
+        except Exception:
+            logger.debug("Post-login capability sync failed for %s.", account_id, exc_info=True)

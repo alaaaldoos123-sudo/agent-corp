@@ -352,6 +352,7 @@ class AgentRunner:
         mode: RunMode,
         pool_name: str,
         model_override: str | None,
+        effort_override: str | None = None,
         max_steps: int,
         mission_id: str | None = None,
         role_stage: str = "specialist",
@@ -413,7 +414,11 @@ class AgentRunner:
             for turn in range(1, clamped_max_steps + 1):
                 routed = await self._pool_router.complete(
                     pool_name,
-                    ProviderRequest(messages=list(messages), model=model_override),
+                    ProviderRequest(
+                        messages=list(messages),
+                        model=model_override,
+                        effort=effort_override,
+                    ),
                     agent_id=agent.slug,
                     source=usage_source,
                 )
@@ -585,7 +590,11 @@ class AgentRunner:
                     )
                     final_routed = await self._pool_router.complete(
                         pool_name,
-                        ProviderRequest(messages=list(messages), model=model_override),
+                        ProviderRequest(
+                            messages=list(messages),
+                            model=model_override,
+                            effort=effort_override,
+                        ),
                         agent_id=agent.slug,
                         source=usage_source,
                     )
