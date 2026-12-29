@@ -39,6 +39,51 @@ _AUTH_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Only CLIs that genuinely block/hang awaiting interactive login get mid-stream abort.
+# `codex` exits immediately with non-zero status on real auth failures and echoes prompts.
+_EARLY_ABORT_PATTERNS: dict[str, re.Pattern[str]] = {
+    "antigravity": re.compile(
+        r"^\s*(?:error:\s*)?authentication required\.?\s*please visit the url to log in",
+        re.IGNORECASE,
+    ),
+    "copilot": re.compile(
+        r"^\s*error:\s*no authentication information found\.?",
+        re.IGNORECASE,
+    ),
+}
+
+
+def _filter_non_echoed_lines(text: str, prompt: str) -> str:
+    """Drop stderr/stdout lines already present in the outgoing prompt (echo immunity)."""
+    if not text:
+        return ""
+    if not prompt:
+        return text
+    prompt_lower = prompt.lower()
+    kept: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        unquoted = stripped.lstrip(">| ").strip()
+        if len(stripped) >= 6 and stripped.lower() in prompt_lower:
+            continue
+        if len(unquoted) >= 6 and unquoted.lower() in prompt_lower:
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _matches_early_abort(provider: str, stderr_text: str, prompt: str) -> bool:
+    """Return True only when a hanging CLI prints its anchored auth-required line un-echoed."""
+    pattern = _EARLY_ABORT_PATTERNS.get(provider)
+    if pattern is None:
+        return False
+    filtered = _filter_non_echoed_lines(stderr_text, prompt)
+    if not filtered:
+        return False
+    return any(pattern.search(line) for line in filtered.splitlines())
+
 
 def _format_prompt(request: ProviderRequest) -> str:
     """Format single- or multi-turn conversation messages cleanly for plain-text CLIs."""
@@ -135,15 +180,28 @@ class CLIBridgeProvider(BaseProvider):
             return argv, None
         return argv, prompt.encode("utf-8")
 
-    def _classify_failure(self, returncode: int, stderr_text: str, stdout_text: str) -> None:
-        combined = f"{stderr_text}\n{stdout_text}".strip()
-        snippet = combined[:400] if combined else f"CLI exited with status {returncode}."
-        if _AUTH_ERROR_RE.search(combined):
+    def _classify_failure(
+        self,
+        returncode: int,
+        stderr_text: str,
+        stdout_text: str,
+        prompt: str = "",
+    ) -> None:
+        non_echoed_err = _filter_non_echoed_lines(stderr_text, prompt).strip()
+        non_echoed_out = _filter_non_echoed_lines(stdout_text, prompt).strip()
+        check_target = non_echoed_err if non_echoed_err else non_echoed_out
+        snippet_source = non_echoed_err or non_echoed_out or stderr_text.strip() or stdout_text
+        snippet = (
+            snippet_source.strip()[:400]
+            if snippet_source.strip()
+            else f"CLI exited with status {returncode}."
+        )
+        if check_target and _AUTH_ERROR_RE.search(check_target):
             raise ProviderAuthError(
                 f"CLI authentication error (exit {returncode}): {snippet}",
                 provider=self._provider,
             )
-        if _RATE_LIMIT_RE.search(combined):
+        if check_target and _RATE_LIMIT_RE.search(check_target):
             raise ProviderRateLimitError(
                 f"CLI rate limited (exit {returncode}): {snippet}",
                 provider=self._provider,
@@ -167,8 +225,9 @@ class CLIBridgeProvider(BaseProvider):
         self,
         proc: asyncio.subprocess.Process,
         stdin_bytes: bytes | None,
+        prompt: str = "",
     ) -> tuple[str, str]:
-        """Read stdout/stderr concurrently and abort immediately if auth-required appears."""
+        """Read stdout/stderr concurrently; abort early only for known hanging auth prompts."""
         if stdin_bytes is not None and proc.stdin is not None:
             proc.stdin.write(stdin_bytes)
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
@@ -178,6 +237,7 @@ class CLIBridgeProvider(BaseProvider):
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
         auth_abort_event = asyncio.Event()
+        watch_early_abort = self._provider in _EARLY_ABORT_PATTERNS
 
         async def _pump_stdout() -> None:
             assert proc.stdout is not None
@@ -194,10 +254,13 @@ class CLIBridgeProvider(BaseProvider):
                 if not chunk:
                     break
                 stderr_chunks.append(chunk)
-                cleaned_err = strip_ansi(b"".join(stderr_chunks).decode("utf-8", errors="replace"))
-                if _AUTH_ERROR_RE.search(cleaned_err):
-                    auth_abort_event.set()
-                    break
+                if watch_early_abort:
+                    cleaned_err = strip_ansi(
+                        b"".join(stderr_chunks).decode("utf-8", errors="replace")
+                    )
+                    if _matches_early_abort(self._provider, cleaned_err, prompt):
+                        auth_abort_event.set()
+                        break
 
         stdout_task = asyncio.create_task(_pump_stdout())
         stderr_task = asyncio.create_task(_pump_stderr())
@@ -205,7 +268,7 @@ class CLIBridgeProvider(BaseProvider):
         abort_task = asyncio.create_task(auth_abort_event.wait())
 
         try:
-            done, pending = await asyncio.wait(
+            done, _pending = await asyncio.wait(
                 [wait_task, abort_task],
                 return_when=asyncio.FIRST_COMPLETED,
                 timeout=self._timeout,
@@ -216,8 +279,9 @@ class CLIBridgeProvider(BaseProvider):
                 stderr_text = strip_ansi(
                     b"".join(stderr_chunks).decode("utf-8", errors="replace")
                 ).strip()
+                filtered_err = _filter_non_echoed_lines(stderr_text, prompt).strip() or stderr_text
                 raise ProviderAuthError(
-                    f"CLI authentication required: {stderr_text[:400]}",
+                    f"CLI authentication required: {filtered_err[:400]}",
                     provider=self._provider,
                 )
 
@@ -226,14 +290,15 @@ class CLIBridgeProvider(BaseProvider):
                 stderr_text = strip_ansi(
                     b"".join(stderr_chunks).decode("utf-8", errors="replace")
                 ).strip()
-                if _AUTH_ERROR_RE.search(stderr_text):
+                non_echoed_err = _filter_non_echoed_lines(stderr_text, prompt).strip()
+                if non_echoed_err and _AUTH_ERROR_RE.search(non_echoed_err):
                     raise ProviderAuthError(
-                        f"CLI authentication required: {stderr_text[:400]}",
+                        f"CLI authentication required: {non_echoed_err[:400]}",
                         provider=self._provider,
                     )
-                if _RATE_LIMIT_RE.search(stderr_text):
+                if non_echoed_err and _RATE_LIMIT_RE.search(non_echoed_err):
                     raise ProviderRateLimitError(
-                        f"CLI rate limited before timeout: {stderr_text[:400]}",
+                        f"CLI rate limited before timeout: {non_echoed_err[:400]}",
                         provider=self._provider,
                     )
                 raise ProviderTransientError(
@@ -284,10 +349,12 @@ class CLIBridgeProvider(BaseProvider):
                 provider=self._provider,
             ) from exc
 
-        stdout_text, stderr_text = await self._read_streams_with_auth_abort(proc, stdin_bytes)
+        stdout_text, stderr_text = await self._read_streams_with_auth_abort(
+            proc, stdin_bytes, prompt
+        )
 
         if proc.returncode != 0:
-            self._classify_failure(proc.returncode or 1, stderr_text, stdout_text)
+            self._classify_failure(proc.returncode or 1, stderr_text, stdout_text, prompt)
 
         return ProviderResponse(
             content=stdout_text,

@@ -52,6 +52,25 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(UTC)
 
 
+def _truncate_error(message: str | None) -> str | None:
+    if message is None:
+        return None
+    cleaned = message.strip()
+    return cleaned[:500] if cleaned else None
+
+
+def _summarize_failover_trace(trace: list[FailoverTraceEvent]) -> str:
+    """Build a concise human-readable root-cause summary from failover trace events."""
+    if not trace:
+        return ""
+    failure_events = [ev for ev in trace if ev.account_label]
+    last = failure_events[-1] if failure_events else trace[-1]
+    if last.account_label:
+        prov = f" ({last.provider})" if last.provider else ""
+        return f"Last attempt: {last.account_label}{prov} -> {last.detail}"
+    return f"Reason: {last.detail}"
+
+
 @dataclass(slots=True)
 class _AccountSlot:
     """In-memory candidate snapshot decoupled from any active SQLAlchemy session."""
@@ -161,6 +180,7 @@ class SmartPoolRouter(BasePoolRouter):
                     if cooldown_until is not None and cooldown_until <= now:
                         account.status = AccountStatus.ACTIVE
                         account.cooldown_until = None
+                        account.last_error = None
                         recovered = True
                         trace.append(
                             FailoverTraceEvent(
@@ -264,24 +284,41 @@ class SmartPoolRouter(BasePoolRouter):
             account = await session.get(Account, account_id)
             if account is not None:
                 account.last_used_at = utc_now()
+                account.last_error = None
                 await session.commit()
 
-    async def _persist_cooldown(self, account_id: str, seconds: float) -> datetime:
+    async def _persist_last_error(self, account_id: str, last_error: str) -> None:
+        async with self._session_factory() as session:
+            account = await session.get(Account, account_id)
+            if account is not None:
+                account.last_error = _truncate_error(last_error)
+                await session.commit()
+
+    async def _persist_cooldown(
+        self,
+        account_id: str,
+        seconds: float,
+        last_error: str | None = None,
+    ) -> datetime:
         cooldown_until = utc_now() + timedelta(seconds=max(0.5, seconds))
         async with self._session_factory() as session:
             account = await session.get(Account, account_id)
             if account is not None:
                 account.status = AccountStatus.COOLDOWN
                 account.cooldown_until = cooldown_until
+                if last_error is not None:
+                    account.last_error = _truncate_error(last_error)
                 await session.commit()
         return cooldown_until
 
-    async def _persist_expired(self, account_id: str) -> None:
+    async def _persist_expired(self, account_id: str, last_error: str | None = None) -> None:
         async with self._session_factory() as session:
             account = await session.get(Account, account_id)
             if account is not None:
                 account.status = AccountStatus.EXPIRED
                 account.cooldown_until = None
+                if last_error is not None:
+                    account.last_error = _truncate_error(last_error)
                 await session.commit()
 
     async def mark_cooldown(self, account_id: str, seconds: int) -> None:
@@ -385,10 +422,13 @@ class SmartPoolRouter(BasePoolRouter):
                 provider = self._registry.create(account, credentials)
                 response = await provider.generate(request)
         except ProviderRateLimitError as exc:
-            await self._persist_cooldown(account_id, exc.retry_after or 30.0)
+            await self._persist_cooldown(account_id, exc.retry_after or 30.0, exc.message)
             raise
-        except ProviderAuthError:
-            await self._persist_expired(account_id)
+        except ProviderAuthError as exc:
+            await self._persist_expired(account_id, exc.message)
+            raise
+        except ProviderError as exc:
+            await self._persist_last_error(account_id, exc.message)
             raise
         finally:
             await self.release_account(account_id)
@@ -475,7 +515,7 @@ class SmartPoolRouter(BasePoolRouter):
                     )
                     jitter = random.uniform(0.25, min(5.0, max(1.0, base_cooldown * 0.15)))
                     total_cooldown = base_cooldown + jitter
-                    await self._persist_cooldown(slot.account_id, total_cooldown)
+                    await self._persist_cooldown(slot.account_id, total_cooldown, exc.message)
                     trace.append(
                         FailoverTraceEvent(
                             pool_name=snapshot.name,
@@ -497,7 +537,7 @@ class SmartPoolRouter(BasePoolRouter):
                     continue
                 except ProviderAuthError as exc:
                     attempted_ids.add(slot.account_id)
-                    await self._persist_expired(slot.account_id)
+                    await self._persist_expired(slot.account_id, exc.message)
                     trace.append(
                         FailoverTraceEvent(
                             pool_name=snapshot.name,
@@ -514,6 +554,7 @@ class SmartPoolRouter(BasePoolRouter):
                     )
                     continue
                 except ProviderTransientError as exc:
+                    await self._persist_last_error(slot.account_id, exc.message)
                     other_available = any(
                         cand.account_id not in attempted_ids and cand.account_id != slot.account_id
                         for cand in snapshot.candidates
@@ -544,6 +585,7 @@ class SmartPoolRouter(BasePoolRouter):
                         )
                     continue
                 except ProviderError as exc:
+                    await self._persist_last_error(slot.account_id, exc.message)
                     attempted_ids.add(slot.account_id)
                     trace.append(
                         FailoverTraceEvent(
@@ -584,8 +626,14 @@ class SmartPoolRouter(BasePoolRouter):
                 )
             current_pool_name = snapshot.fallback_pool_name
 
+        summary = _summarize_failover_trace(trace)
+        detail_msg = (
+            f"All eligible accounts in pool '{pool_name}' and its fallbacks failed or were empty."
+        )
+        if summary:
+            detail_msg = f"{detail_msg} {summary}"
         raise PoolExhaustedError(
-            f"All eligible accounts in pool '{pool_name}' and its fallbacks failed or were empty.",
+            detail_msg,
             pool_name=pool_name,
             failover_trace=[event.model_dump() for event in trace],
         )

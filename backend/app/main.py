@@ -19,6 +19,7 @@ from app.core.security import FernetCredentialEncryptor
 from app.db.models import AccountPool, AgentBinding, PoolStrategy
 from app.db.session import build_engine, build_session_factory, init_db
 from app.engine.agent_loader import AgentLoader, sync_agents_to_db
+from app.engine.events import MissionEventBus
 from app.engine.mission_manager import MissionManager
 from app.providers.auth_flows import LoginSessionManager
 from app.providers.presets import DEFAULT_POOLS
@@ -108,10 +109,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             skills_dir=runtime_settings.skills_dir,
         )
         agents, _skills = loader.reload()
+        event_bus = MissionEventBus()
         mission_manager = MissionManager(
             session_factory=session_factory,
             pool_router=pool_router,
             agent_loader=loader,
+            event_bus=event_bus,
         )
 
         async with session_factory() as session:
@@ -129,12 +132,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.provider_registry = provider_registry
         app.state.pool_router = pool_router
         app.state.login_manager = login_manager
+        app.state.event_bus = event_bus
         app.state.mission_manager = mission_manager
 
         try:
             yield
         finally:
             await mission_manager.close_all()
+            event_bus.close_all()
             await login_manager.close_all()
             await engine.dispose()
             logger.info("Database engine disposed.")

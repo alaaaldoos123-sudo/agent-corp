@@ -1,4 +1,4 @@
-"""REST API routes for managing registered local Workspaces."""
+"""REST API routes for managing registered local Workspaces and allow-listed checks."""
 
 from __future__ import annotations
 
@@ -8,10 +8,18 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Workspace
+from app.db.models import VerificationRun, Workspace
 from app.db.session import get_db_session
 from app.engine.tools import tool_list_files
-from app.schemas.workspace import WorkspaceCreate, WorkspaceRead, WorkspaceTreeResponse
+from app.engine.verifier import list_available_checks, run_workspace_check
+from app.schemas.workspace import (
+    VerificationRunCreate,
+    VerificationRunRead,
+    WorkspaceCheckInfo,
+    WorkspaceCreate,
+    WorkspaceRead,
+    WorkspaceTreeResponse,
+)
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
@@ -112,4 +120,81 @@ async def get_workspace_tree(
         workspace_id=ws.id,
         root_path=ws.root_path,
         tree=tree,
+    )
+
+
+@router.get("/{workspace_id}/checks", response_model=list[WorkspaceCheckInfo])
+async def get_workspace_checks(
+    workspace_id: str,
+    session: AsyncSession = Depends(get_db_session),  # noqa: B008
+) -> list[WorkspaceCheckInfo]:
+    """List allow-listed verification checks and their live availability for this workspace."""
+    ws = await session.get(Workspace, workspace_id)
+    if ws is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{workspace_id}' was not found.",
+        )
+    root = Path(ws.root_path)
+    if not root.is_dir():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Workspace directory no longer exists: {ws.root_path}",
+        )
+    return [WorkspaceCheckInfo(**item) for item in list_available_checks(root)]
+
+
+@router.post(
+    "/{workspace_id}/checks/{check_id}",
+    response_model=VerificationRunRead,
+)
+async def execute_workspace_check(
+    workspace_id: str,
+    check_id: str,
+    payload: VerificationRunCreate | None = None,
+    session: AsyncSession = Depends(get_db_session),  # noqa: B008
+) -> VerificationRunRead:
+    """Execute one allow-listed verification check safely and persist a VerificationRun record."""
+    ws = await session.get(Workspace, workspace_id)
+    if ws is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace '{workspace_id}' was not found.",
+        )
+    root = Path(ws.root_path)
+    if not root.is_dir():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Workspace directory no longer exists: {ws.root_path}",
+        )
+
+    try:
+        result = await run_workspace_check(root, check_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    record = VerificationRun(
+        workspace_id=ws.id,
+        mission_id=payload.mission_id if payload else None,
+        check_id=result["check_id"],
+        command_display=result["command_display"],
+        exit_code=result["exit_code"],
+        stdout_excerpt=result["stdout_excerpt"],
+        stderr_excerpt=result["stderr_excerpt"],
+        duration_ms=result["duration_ms"],
+    )
+    session.add(record)
+    await session.commit()
+    await session.refresh(record)
+    return VerificationRunRead(
+        id=record.id,
+        workspace_id=record.workspace_id,
+        mission_id=record.mission_id,
+        check_id=record.check_id,
+        command_display=record.command_display,
+        exit_code=record.exit_code,
+        stdout_excerpt=record.stdout_excerpt,
+        stderr_excerpt=record.stderr_excerpt,
+        duration_ms=record.duration_ms,
+        created_at=record.created_at,
     )

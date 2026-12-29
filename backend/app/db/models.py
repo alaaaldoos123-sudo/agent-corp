@@ -216,6 +216,7 @@ class Account(Base):
         index=True,
     )
     cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     max_concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -433,6 +434,20 @@ class TeamMission(Base):
     prompt: Mapped[str] = mapped_column(Text, nullable=False)
     mode: Mapped[str] = mapped_column(String(32), default="safe_review", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True, nullable=False)
+    # Phase 3: Auto-Orchestrator & follow-up iteration thread fields
+    execution_strategy: Mapped[str] = mapped_column(
+        String(32), default="direct_parallel", nullable=False
+    )
+    orchestration_phase: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    delegation_plan_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    executive_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parent_mission_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("team_missions.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    iteration_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )
@@ -458,6 +473,8 @@ class AgentRun(Base):
     )
     agent_id: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
     pool_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    role_stage: Mapped[str] = mapped_column(String(32), default="specialist", nullable=False)
+    assigned_task: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True, nullable=False)
     final_output: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -539,3 +556,32 @@ class FileChangeProposal(Base):
     )
 
     run: Mapped[AgentRun] = relationship(back_populates="proposals")
+
+
+class VerificationRun(Base):
+    """Audit record for an allow-listed post-apply workspace verification check."""
+
+    __tablename__ = "verification_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    workspace_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    mission_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("team_missions.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    check_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    command_display: Mapped[str] = mapped_column(String(255), nullable=False)
+    exit_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    stdout_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    stderr_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    duration_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
