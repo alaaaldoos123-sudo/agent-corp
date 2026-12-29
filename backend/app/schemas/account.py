@@ -107,6 +107,7 @@ class AccountRead(BaseModel):
     default_model: str | None = None
     status: AccountStatus
     cooldown_until: datetime | None = None
+    last_error: str | None = None
     max_concurrency: int
     in_flight: int = 0
     last_used_at: datetime | None = None

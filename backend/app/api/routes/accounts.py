@@ -62,6 +62,7 @@ def _serialize_account(
         default_model=default_model,
         status=account.status,
         cooldown_until=account.cooldown_until,
+        last_error=account.last_error,
         max_concurrency=account.max_concurrency,
         in_flight=pool_router.get_in_flight(account.id),
         last_used_at=account.last_used_at,
@@ -355,6 +356,7 @@ async def update_account(
         account.status = payload.status
         if payload.status == AccountStatus.ACTIVE:
             account.cooldown_until = None
+            account.last_error = None
 
     if "credentials" in fields_set or "default_model" in fields_set:
         existing_creds: dict[str, object] = {}
@@ -395,6 +397,7 @@ async def reset_account_status(
     account = await _load_account(session, account_id)
     account.status = AccountStatus.ACTIVE
     account.cooldown_until = None
+    account.last_error = None
     await session.commit()
 
     encryptor: CredentialEncryptor = request.app.state.encryptor

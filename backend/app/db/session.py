@@ -111,6 +111,7 @@ async def init_db(engine: AsyncEngine) -> None:
                         "identity_id VARCHAR(36) REFERENCES account_identities(id) "
                         "ON DELETE SET NULL",
                     ),
+                    ("last_error", "last_error TEXT"),
                 ],
                 [
                     "CREATE INDEX IF NOT EXISTS ix_accounts_identity_id "

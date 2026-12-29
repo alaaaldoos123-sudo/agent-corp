@@ -378,6 +378,7 @@ export interface AccountRead {
   default_model: string | null;
   status: AccountStatus;
   cooldown_until: string | null;
+  last_error?: string | null;
   max_concurrency: number;
   in_flight: number;
   last_used_at: string | null;
