@@ -112,6 +112,11 @@ async def init_db(engine: AsyncEngine) -> None:
                         "ON DELETE SET NULL",
                     ),
                     ("last_error", "last_error TEXT"),
+                    ("plan_tier", "plan_tier VARCHAR(100)"),
+                    ("plan_source", "plan_source VARCHAR(32)"),
+                    ("available_models_json", "available_models_json TEXT"),
+                    ("usage_snapshot_json", "usage_snapshot_json TEXT"),
+                    ("models_synced_at", "models_synced_at DATETIME"),
                 ],
                 [
                     "CREATE INDEX IF NOT EXISTS ix_accounts_identity_id "
@@ -150,6 +155,13 @@ async def init_db(engine: AsyncEngine) -> None:
                 [
                     ("role_stage", "role_stage VARCHAR(32) NOT NULL DEFAULT 'specialist'"),
                     ("assigned_task", "assigned_task TEXT"),
+                ],
+            )
+            await _ensure_sqlite_columns(
+                conn,
+                "agent_bindings",
+                [
+                    ("effort_override", "effort_override VARCHAR(20)"),
                 ],
             )
 
