@@ -60,6 +60,31 @@ _REFUSAL_NUDGE_MESSAGE = (
     "read the file and reply with its contents."
 )
 
+_INTENT_ONLY_RE = re.compile(
+    r"(i will now|i['’]ll inspect|i will inspect|i['’]ll review|i will review|"
+    r"i['’]ll check|i will check|i['’]ll read|i will read|"
+    r"let me inspect|let me read|let me check|let me review|"
+    r"i am going to (?:check|inspect|read|review)|"
+    r"i['’]m going to (?:check|inspect|read|review)|"
+    r"سأقوم\s+ب|سأقوم\s+الآن|سأفحص|سأتحقق|سأراجع|"
+    r"سأبدأ\s+بفحص|سأبدأ\s+بقراءة|دعني\s+أفحص|دعني\s+أراجع|دعني\s+أقرأ|سأقرأ)",
+    re.IGNORECASE,
+)
+
+_INTENT_ONLY_NUDGE_MESSAGE = (
+    "You announced that you will inspect files, but did not output a tool_call block. "
+    "Do NOT describe what you will do—immediately output a single ```tool_call JSON block "
+    "(e.g. read_file or search_code) now so the host can return the file contents."
+)
+
+
+def _looks_like_deferred_intent(text: str) -> bool:
+    """Detect brief replies that announce future file inspection without emitting a tool_call."""
+    stripped = text.strip()
+    if not stripped or len(stripped) >= 900:
+        return False
+    return bool(_INTENT_ONLY_RE.search(stripped))
+
 
 def _looks_like_tool_refusal(text: str) -> bool:
     """Detect step-1 refusals where an agentic CLI looks for native tool declarations."""
@@ -380,12 +405,17 @@ class AgentRunner:
         step_counter = 0
         clamped_max_steps = max(1, min(15, max_steps))
         nudged = False
+        intent_nudged = False
+        tool_calls_executed = 0
+        usage_source = "orchestrator" if role_stage != "specialist" else "mission"
 
         try:
             for turn in range(1, clamped_max_steps + 1):
                 routed = await self._pool_router.complete(
                     pool_name,
                     ProviderRequest(messages=list(messages), model=model_override),
+                    agent_id=agent.slug,
+                    source=usage_source,
                 )
                 total_latency_ms += routed.latency_ms
                 if routed.used_account_label not in accounts_used:
@@ -418,6 +448,31 @@ class AgentRunner:
                         messages.append(ProviderMessage(role="assistant", content=text))
                         messages.append(
                             ProviderMessage(role="user", content=_REFUSAL_NUDGE_MESSAGE)
+                        )
+                        continue
+
+                    if (
+                        allow_tools
+                        and clamped_max_steps > 1
+                        and (turn == 1 or tool_calls_executed == 0)
+                        and not intent_nudged
+                        and _looks_like_deferred_intent(text)
+                    ):
+                        intent_nudged = True
+                        await self._record_step(
+                            run_id=run_id,
+                            mission_id=mission_id,
+                            agent_id=agent.slug,
+                            step_number=step_counter,
+                            kind="llm_call",
+                            content=text,
+                            account_label=routed.used_account_label,
+                            model_used=routed.response.model,
+                            latency_ms=routed.latency_ms,
+                        )
+                        messages.append(ProviderMessage(role="assistant", content=text))
+                        messages.append(
+                            ProviderMessage(role="user", content=_INTENT_ONLY_NUDGE_MESSAGE)
                         )
                         continue
 
@@ -485,6 +540,7 @@ class AgentRunner:
                     messages.append(ProviderMessage(role="tool", content=tool_result))
                 else:
                     assert parsed.tool is not None and parsed.args is not None
+                    tool_calls_executed += 1
                     tool_result = _truncate_output(
                         await self._execute_tool(
                             run_id=run_id,
@@ -530,6 +586,8 @@ class AgentRunner:
                     final_routed = await self._pool_router.complete(
                         pool_name,
                         ProviderRequest(messages=list(messages), model=model_override),
+                        agent_id=agent.slug,
+                        source=usage_source,
                     )
                     total_latency_ms += final_routed.latency_ms
                     if final_routed.used_account_label not in accounts_used:
