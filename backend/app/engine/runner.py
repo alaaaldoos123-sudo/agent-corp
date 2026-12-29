@@ -13,6 +13,7 @@ from typing import Any, Literal
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import AgentRun, FileChangeProposal, RunStep, utc_now
+from app.engine.events import MissionEventBus
 from app.engine.prompt_builder import RunMode, compile_agent_system_prompt
 from app.engine.tools import (
     SandboxSecurityError,
@@ -149,9 +150,15 @@ class AgentRunner:
         *,
         session_factory: async_sessionmaker[AsyncSession],
         pool_router: SmartPoolRouter,
+        event_bus: MissionEventBus | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._pool_router = pool_router
+        self._event_bus = event_bus
+
+    def _emit(self, mission_id: str | None, event: str, data: dict[str, Any]) -> None:
+        if self._event_bus is not None and mission_id:
+            self._event_bus.publish(mission_id, event, data)
 
     async def _record_step(
         self,
@@ -160,27 +167,52 @@ class AgentRunner:
         step_number: int,
         kind: Literal["llm_call", "tool_call", "final_answer", "error"],
         content: str,
+        mission_id: str | None = None,
+        agent_id: str | None = None,
         tool_name: str | None = None,
         tool_args: dict[str, Any] | None = None,
         account_label: str | None = None,
         model_used: str | None = None,
         latency_ms: float = 0.0,
     ) -> None:
+        serialized_args = json.dumps(tool_args) if tool_args is not None else None
         async with self._session_factory() as session:
-            session.add(
-                RunStep(
-                    run_id=run_id,
-                    step_number=step_number,
-                    kind=kind,
-                    tool_name=tool_name,
-                    tool_args_json=json.dumps(tool_args) if tool_args is not None else None,
-                    content=content,
-                    account_label=account_label,
-                    model_used=model_used,
-                    latency_ms=latency_ms,
-                )
+            step = RunStep(
+                run_id=run_id,
+                step_number=step_number,
+                kind=kind,
+                tool_name=tool_name,
+                tool_args_json=serialized_args,
+                content=content,
+                account_label=account_label,
+                model_used=model_used,
+                latency_ms=latency_ms,
             )
+            session.add(step)
             await session.commit()
+            await session.refresh(step)
+
+        self._emit(
+            mission_id,
+            "step_created",
+            {
+                "run_id": run_id,
+                "agent_id": agent_id,
+                "step": {
+                    "id": step.id,
+                    "run_id": step.run_id,
+                    "step_number": step.step_number,
+                    "kind": step.kind,
+                    "tool_name": step.tool_name,
+                    "tool_args_json": step.tool_args_json,
+                    "content": step.content,
+                    "account_label": step.account_label,
+                    "model_used": step.model_used,
+                    "latency_ms": step.latency_ms,
+                    "created_at": step.created_at.isoformat(),
+                },
+            },
+        )
 
     async def _update_run(self, run_id: str, **fields: Any) -> None:
         async with self._session_factory() as session:
@@ -194,6 +226,8 @@ class AgentRunner:
         self,
         *,
         run_id: str,
+        mission_id: str | None,
+        agent_id: str,
         workspace_id: str,
         workspace_root: Path,
         mode: RunMode,
@@ -246,7 +280,29 @@ class AgentRunner:
                     )
                     session.add(proposal)
                     await session.commit()
+                    await session.refresh(proposal)
                     proposal_id = proposal.id
+
+                self._emit(
+                    mission_id,
+                    "proposal_created",
+                    {
+                        "proposal": {
+                            "id": proposal.id,
+                            "run_id": proposal.run_id,
+                            "agent_id": agent_id,
+                            "workspace_id": proposal.workspace_id,
+                            "relative_path": proposal.relative_path,
+                            "action": proposal.action,
+                            "summary": proposal.summary,
+                            "proposed_content": proposal.proposed_content,
+                            "unified_diff": proposal.unified_diff,
+                            "status": proposal.status,
+                            "applied_at": None,
+                            "created_at": proposal.created_at.isoformat(),
+                        }
+                    },
+                )
                 return (
                     f"Staged {staged['action']} proposal `{proposal_id}` for "
                     f"`{staged['relative_path']}` (status=pending; awaiting user approval). "
@@ -272,19 +328,37 @@ class AgentRunner:
         pool_name: str,
         model_override: str | None,
         max_steps: int,
+        mission_id: str | None = None,
+        role_stage: str = "specialist",
+        extra_instructions: str | None = None,
+        allow_tools: bool = True,
     ) -> str:
         """Execute the full loop for one AgentRun and return its terminal status."""
         await self._update_run(run_id, status="running")
+        self._emit(
+            mission_id,
+            "run_started",
+            {
+                "run_id": run_id,
+                "agent_id": agent.slug,
+                "role_stage": role_stage,
+                "pool_name": pool_name,
+                "status": "running",
+            },
+        )
 
         workspace_tree: str | None = None
-        try:
-            workspace_tree = tool_list_files(workspace_root, path=".", max_depth=2, max_entries=60)
-        except Exception as exc:
-            logger.warning(
-                "Could not snapshot workspace tree for %s: %s",
-                workspace_root,
-                exc,
-            )
+        if allow_tools:
+            try:
+                workspace_tree = tool_list_files(
+                    workspace_root, path=".", max_depth=2, max_entries=60
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not snapshot workspace tree for %s: %s",
+                    workspace_root,
+                    exc,
+                )
 
         system_prompt = compile_agent_system_prompt(
             agent=agent,
@@ -293,6 +367,8 @@ class AgentRunner:
             workspace_root=str(workspace_root),
             mode=mode,
             workspace_tree=workspace_tree,
+            extra_instructions=extra_instructions,
+            allow_tools=allow_tools,
         )
         messages: list[ProviderMessage] = [
             ProviderMessage(role="system", content=system_prompt),
@@ -317,11 +393,12 @@ class AgentRunner:
 
                 text = routed.response.content.strip()
                 step_counter += 1
-                parsed = parse_tool_call(text)
+                parsed = parse_tool_call(text) if allow_tools else None
 
                 if parsed is None:
                     if (
-                        turn == 1
+                        allow_tools
+                        and turn == 1
                         and clamped_max_steps > 1
                         and not nudged
                         and _looks_like_tool_refusal(text)
@@ -329,6 +406,8 @@ class AgentRunner:
                         nudged = True
                         await self._record_step(
                             run_id=run_id,
+                            mission_id=mission_id,
+                            agent_id=agent.slug,
                             step_number=step_counter,
                             kind="llm_call",
                             content=text,
@@ -344,6 +423,8 @@ class AgentRunner:
 
                     await self._record_step(
                         run_id=run_id,
+                        mission_id=mission_id,
+                        agent_id=agent.slug,
                         step_number=step_counter,
                         kind="final_answer",
                         content=text,
@@ -360,10 +441,23 @@ class AgentRunner:
                         accounts_used_json=accounts_used,
                         completed_at=utc_now(),
                     )
+                    self._emit(
+                        mission_id,
+                        "run_finished",
+                        {
+                            "run_id": run_id,
+                            "agent_id": agent.slug,
+                            "role_stage": role_stage,
+                            "status": "completed",
+                            "latency_ms": round(total_latency_ms, 2),
+                        },
+                    )
                     return "completed"
 
                 await self._record_step(
                     run_id=run_id,
+                    mission_id=mission_id,
+                    agent_id=agent.slug,
                     step_number=step_counter,
                     kind="llm_call",
                     content=text,
@@ -381,6 +475,8 @@ class AgentRunner:
                     step_counter += 1
                     await self._record_step(
                         run_id=run_id,
+                        mission_id=mission_id,
+                        agent_id=agent.slug,
                         step_number=step_counter,
                         kind="error",
                         tool_name="parser",
@@ -392,6 +488,8 @@ class AgentRunner:
                     tool_result = _truncate_output(
                         await self._execute_tool(
                             run_id=run_id,
+                            mission_id=mission_id,
+                            agent_id=agent.slug,
                             workspace_id=workspace_id,
                             workspace_root=workspace_root,
                             mode=mode,
@@ -402,6 +500,8 @@ class AgentRunner:
                     step_counter += 1
                     await self._record_step(
                         run_id=run_id,
+                        mission_id=mission_id,
+                        agent_id=agent.slug,
                         step_number=step_counter,
                         kind="tool_call",
                         tool_name=parsed.tool,
@@ -439,6 +539,8 @@ class AgentRunner:
                     step_counter += 1
                     await self._record_step(
                         run_id=run_id,
+                        mission_id=mission_id,
+                        agent_id=agent.slug,
                         step_number=step_counter,
                         kind="final_answer",
                         content=final_text,
@@ -455,6 +557,17 @@ class AgentRunner:
                         accounts_used_json=accounts_used,
                         completed_at=utc_now(),
                     )
+                    self._emit(
+                        mission_id,
+                        "run_finished",
+                        {
+                            "run_id": run_id,
+                            "agent_id": agent.slug,
+                            "role_stage": role_stage,
+                            "status": "completed",
+                            "latency_ms": round(total_latency_ms, 2),
+                        },
+                    )
                     return "completed"
 
             return "completed"
@@ -468,12 +581,25 @@ class AgentRunner:
                 accounts_used_json=accounts_used,
                 completed_at=utc_now(),
             )
+            self._emit(
+                mission_id,
+                "run_finished",
+                {
+                    "run_id": run_id,
+                    "agent_id": agent.slug,
+                    "role_stage": role_stage,
+                    "status": "cancelled",
+                    "latency_ms": round(total_latency_ms, 2),
+                },
+            )
             raise
         except Exception as exc:
             logger.exception("AgentRun %s failed (%s).", run_id, agent.slug)
             step_counter += 1
             await self._record_step(
                 run_id=run_id,
+                mission_id=mission_id,
+                agent_id=agent.slug,
                 step_number=step_counter,
                 kind="error",
                 content=str(exc),
@@ -486,5 +612,16 @@ class AgentRunner:
                 total_latency_ms=round(total_latency_ms, 2),
                 accounts_used_json=accounts_used,
                 completed_at=utc_now(),
+            )
+            self._emit(
+                mission_id,
+                "run_finished",
+                {
+                    "run_id": run_id,
+                    "agent_id": agent.slug,
+                    "role_stage": role_stage,
+                    "status": "failed",
+                    "latency_ms": round(total_latency_ms, 2),
+                },
             )
             return "failed"

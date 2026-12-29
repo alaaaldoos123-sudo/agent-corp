@@ -17,6 +17,8 @@ def compile_agent_system_prompt(
     workspace_root: str,
     mode: RunMode,
     workspace_tree: str | None = None,
+    extra_instructions: str | None = None,
+    allow_tools: bool = True,
 ) -> str:
     """Build a provider-agnostic system prompt using a plain-text host relay protocol."""
     skill_blocks: list[str] = []
@@ -60,20 +62,14 @@ def compile_agent_system_prompt(
             f"```\n{workspace_tree.strip()}\n```"
         )
 
-    return f"""You are **{agent.name}** ({agent.role_title}, {agent.department}) inside AgentCorp.
+    extra_section = ""
+    if extra_instructions and extra_instructions.strip():
+        extra_section = (
+            f"\n\n## Additional Orchestration Instructions\n{extra_instructions.strip()}"
+        )
 
-## Role Instructions
-{agent.system_prompt.strip()}
-
-## Attached Engineering Skills
-{skills_section}
-
-## Active Workspace Context
-- **Workspace Name:** {workspace_name}
-- **Workspace Root:** `{workspace_root}`
-- **Execution Mode:** `{mode}`{snapshot_section}
-
-## Plain-Text Host Relay Protocol (Provider-Agnostic)
+    if allow_tools:
+        protocol_section = f"""## Plain-Text Host Relay Protocol (Provider-Agnostic)
 CRITICAL: `list_files`, `read_file`, `search_code`, and `propose_file_change` are **NOT native
 function-calling tools** in your CLI runtime.
 - Do NOT look for them in your native tool registry.
@@ -97,3 +93,24 @@ Example — print ONLY this single block and stop:
 Wait for AgentCorp to return the tool result in the next message before continuing.
 When you have gathered enough evidence and are ready to finish, respond with your clear,
 structured final answer WITHOUT any `tool_call` block."""
+    else:
+        protocol_section = (
+            "## Response Mode\n"
+            "No tools are needed or available in this synthesis step. "
+            "Respond directly with your clear, structured final Markdown answer."
+        )
+
+    return f"""You are **{agent.name}** ({agent.role_title}, {agent.department}) inside AgentCorp.
+
+## Role Instructions
+{agent.system_prompt.strip()}
+
+## Attached Engineering Skills
+{skills_section}
+
+## Active Workspace Context
+- **Workspace Name:** {workspace_name}
+- **Workspace Root:** `{workspace_root}`
+- **Execution Mode:** `{mode}`{snapshot_section}{extra_section}
+
+{protocol_section}"""
