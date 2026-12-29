@@ -142,11 +142,20 @@ class OpenAICompatibleProvider(BaseProvider):
             payload["temperature"] = request.temperature
         if request.max_tokens is not None:
             payload["max_tokens"] = request.max_tokens
+        if request.effort:
+            payload["reasoning_effort"] = request.effort
 
         url = f"{self._base_url}/chat/completions"
         try:
             async with httpx.AsyncClient(**self._client_kwargs(self._timeout)) as client:
                 response = await client.post(url, json=payload, headers=self._headers())
+                if (
+                    "reasoning_effort" in payload
+                    and response.status_code in (400, 422)
+                    and "reasoning_effort" in response.text.lower()
+                ):
+                    payload_retry = {k: v for k, v in payload.items() if k != "reasoning_effort"}
+                    response = await client.post(url, json=payload_retry, headers=self._headers())
         except httpx.TimeoutException as exc:
             raise ProviderTransientError(
                 f"Timeout calling {self._provider} gateway ({self._base_url}).",

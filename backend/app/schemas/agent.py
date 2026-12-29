@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.db.models import AgentSource
+from app.providers.model_sync import validate_effort_level, validate_model_id
 
 
 class SkillDefinition(BaseModel):
@@ -53,6 +54,7 @@ class AgentDefinition(BaseModel):
     description: str = ""
     preferred_pool: str = Field(default="default", min_length=1, max_length=100)
     model_override: str | None = None
+    effort_override: str | None = None
     skills: list[str] = Field(default_factory=list)
     allowed_tools: list[str] = Field(default_factory=list)
     system_prompt: str = Field(..., min_length=1)
@@ -80,7 +82,18 @@ class AgentCreate(BaseModel):
     preferred_pool: str = Field(default="default", min_length=1, max_length=100)
     target_pool_name: str | None = Field(default=None, min_length=1, max_length=100)
     model_override: str | None = Field(default=None, max_length=200)
+    effort_override: str | None = Field(default=None, max_length=20)
     max_steps: int = Field(default=6, ge=1, le=15)
+
+    @field_validator("model_override", mode="before")
+    @classmethod
+    def check_model_override(cls, value: str | None) -> str | None:
+        return validate_model_id(value)
+
+    @field_validator("effort_override", mode="before")
+    @classmethod
+    def check_effort_override(cls, value: str | None) -> str | None:
+        return validate_effort_level(value)
 
 
 class AgentUpdate(BaseModel):
@@ -96,7 +109,18 @@ class AgentUpdate(BaseModel):
     preferred_pool: str = Field(default="default", min_length=1, max_length=100)
     target_pool_name: str | None = Field(default=None, min_length=1, max_length=100)
     model_override: str | None = Field(default=None, max_length=200)
+    effort_override: str | None = Field(default=None, max_length=20)
     max_steps: int | None = Field(default=None, ge=1, le=15)
+
+    @field_validator("model_override", mode="before")
+    @classmethod
+    def check_model_override(cls, value: str | None) -> str | None:
+        return validate_model_id(value)
+
+    @field_validator("effort_override", mode="before")
+    @classmethod
+    def check_effort_override(cls, value: str | None) -> str | None:
+        return validate_effort_level(value)
 
 
 class AgentBindingUpdate(BaseModel):
@@ -104,8 +128,19 @@ class AgentBindingUpdate(BaseModel):
 
     target_pool_name: str | None = Field(default=None, min_length=1, max_length=100)
     model_override: str | None = Field(default=None, max_length=200)
+    effort_override: str | None = Field(default=None, max_length=20)
     enabled_skills: list[str] | None = None
     max_steps: int | None = Field(default=None, ge=1, le=15)
+
+    @field_validator("model_override", mode="before")
+    @classmethod
+    def check_model_override(cls, value: str | None) -> str | None:
+        return validate_model_id(value)
+
+    @field_validator("effort_override", mode="before")
+    @classmethod
+    def check_effort_override(cls, value: str | None) -> str | None:
+        return validate_effort_level(value)
 
 
 class AgentBindingRead(BaseModel):
@@ -116,6 +151,7 @@ class AgentBindingRead(BaseModel):
     agent_id: str
     target_pool_name: str
     model_override: str | None = None
+    effort_override: str | None = None
     enabled_skills_json: list[str] = Field(default_factory=list)
     max_steps: int
     updated_at: datetime

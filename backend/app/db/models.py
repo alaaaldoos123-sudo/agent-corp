@@ -217,6 +217,14 @@ class Account(Base):
     )
     cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Phase 5: subscription-aware plan & model discovery metadata
+    plan_tier: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    plan_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    available_models_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    usage_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    models_synced_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     max_concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -412,6 +420,7 @@ class AgentBinding(Base):
     agent_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     target_pool_name: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
     model_override: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    effort_override: Mapped[str | None] = mapped_column(String(20), nullable=True)
     enabled_skills_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     max_steps: Mapped[int] = mapped_column(Integer, default=6, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(

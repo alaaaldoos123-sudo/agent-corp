@@ -46,6 +46,7 @@ def _merge_binding(agent: AgentDefinition, binding: AgentBinding | None) -> Agen
         update={
             "target_pool_name": binding.target_pool_name,
             "model_override": binding.model_override,
+            "effort_override": binding.effort_override,
             "enabled_skills": list(binding.enabled_skills_json),
             "max_steps": binding.max_steps,
         }
@@ -109,6 +110,7 @@ async def create_agent(
             agent_id=safe_slug,
             target_pool_name=target_pool,
             model_override=payload.model_override.strip() if payload.model_override else None,
+            effort_override=payload.effort_override,
             enabled_skills_json=deduped_skills,
             max_steps=payload.max_steps,
         )
@@ -118,6 +120,7 @@ async def create_agent(
         binding.model_override = (
             payload.model_override.strip() if payload.model_override else None
         )
+        binding.effort_override = payload.effort_override
         binding.enabled_skills_json = deduped_skills
         binding.max_steps = payload.max_steps
 
@@ -192,6 +195,7 @@ async def update_agent(
             agent_id=existing.slug,
             target_pool_name=preferred_pool,
             model_override=payload.model_override.strip() if payload.model_override else None,
+            effort_override=payload.effort_override,
             enabled_skills_json=deduped_skills,
             max_steps=payload.max_steps or 6,
         )
@@ -203,6 +207,8 @@ async def update_agent(
             binding.model_override = (
                 payload.model_override.strip() if payload.model_override else None
             )
+        if "effort_override" in payload.model_fields_set:
+            binding.effort_override = payload.effort_override
         binding.enabled_skills_json = deduped_skills
         if payload.max_steps is not None:
             binding.max_steps = payload.max_steps
@@ -297,6 +303,8 @@ async def update_agent_binding(
         binding.model_override = (
             payload.model_override.strip() if payload.model_override else None
         )
+    if "effort_override" in fields_set:
+        binding.effort_override = payload.effort_override
     if "enabled_skills" in fields_set and payload.enabled_skills is not None:
         binding.enabled_skills_json = list(dict.fromkeys(payload.enabled_skills))
     if "max_steps" in fields_set and payload.max_steps is not None:

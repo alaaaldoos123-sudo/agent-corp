@@ -1,17 +1,22 @@
-import { useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   type AccountPoolRead,
   type AgentDefinition,
+  type EffortLevel,
+  type PoolModelsResponse,
   type SkillDefinition,
   createAgent,
   createSkill,
   deleteAgent,
   deleteSkill,
+  fetchPoolModels,
+  syncAllAccountModels,
   updateAgent,
   updateAgentBinding,
   updateSkill,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import ModelEffortPicker from "./ModelEffortPicker";
 
 interface CompanyStudioTabProps {
   agents: AgentDefinition[];
@@ -22,7 +27,8 @@ interface CompanyStudioTabProps {
 
 interface DraftBinding {
   target_pool_name: string;
-  model_override: string;
+  model_override: string | null;
+  effort_override: EffortLevel | null;
   max_steps: number;
 }
 
@@ -35,7 +41,8 @@ interface AgentFormState {
   description: string;
   system_prompt: string;
   target_pool_name: string;
-  model_override: string;
+  model_override: string | null;
+  effort_override: EffortLevel | null;
   max_steps: number;
   skills: string[];
 }
@@ -68,13 +75,46 @@ export default function CompanyStudioTab({
   const [agentModal, setAgentModal] = useState<AgentFormState | null>(null);
   const [skillModal, setSkillModal] = useState<SkillFormState | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [poolModelsMap, setPoolModelsMap] = useState<Record<string, PoolModelsResponse>>({});
+  const [syncingModels, setSyncingModels] = useState(false);
 
   const poolNames = Array.from(new Set(["default", ...pools.map((p) => p.name)]));
+
+  const loadPoolModels = useCallback(async (name: string) => {
+    try {
+      const res = await fetchPoolModels(name);
+      setPoolModelsMap((prev) => ({ ...prev, [name]: res }));
+    } catch {
+      // ignore missing/empty pool
+    }
+  }, []);
+
+  useEffect(() => {
+    for (const name of poolNames) {
+      if (!poolModelsMap[name]) {
+        void loadPoolModels(name);
+      }
+    }
+  }, [poolNames.join(","), loadPoolModels]);
+
+  const handleSyncAllModels = async () => {
+    setSyncingModels(true);
+    try {
+      await syncAllAccountModels();
+      await Promise.all(poolNames.map((n) => loadPoolModels(n)));
+      await onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed syncing models.");
+    } finally {
+      setSyncingModels(false);
+    }
+  };
 
   const getDraft = (agent: AgentDefinition): DraftBinding =>
     drafts[agent.slug] ?? {
       target_pool_name: agent.target_pool_name || "default",
-      model_override: agent.model_override ?? "",
+      model_override: agent.model_override ?? null,
+      effort_override: agent.effort_override ?? null,
       max_steps: agent.max_steps || 6,
     };
 
@@ -93,7 +133,8 @@ export default function CompanyStudioTab({
     try {
       await updateAgentBinding(agent.slug, {
         target_pool_name: draft.target_pool_name,
-        model_override: draft.model_override.trim() || null,
+        model_override: draft.model_override?.trim() || null,
+        effort_override: draft.effort_override ?? null,
         max_steps: Math.max(1, Math.min(15, draft.max_steps)),
       });
       await onSaved();
@@ -119,7 +160,8 @@ export default function CompanyStudioTab({
       description: "",
       system_prompt: "",
       target_pool_name: poolNames[0] ?? "default",
-      model_override: "",
+      model_override: null,
+      effort_override: null,
       max_steps: 6,
       skills: [],
     });
@@ -136,7 +178,8 @@ export default function CompanyStudioTab({
       description: agent.description ?? "",
       system_prompt: agent.system_prompt,
       target_pool_name: agent.target_pool_name || "default",
-      model_override: agent.model_override ?? "",
+      model_override: agent.model_override ?? null,
+      effort_override: agent.effort_override ?? null,
       max_steps: agent.max_steps || 6,
       skills: agent.enabled_skills.length > 0 ? [...agent.enabled_skills] : [...agent.skills],
     });
@@ -153,7 +196,8 @@ export default function CompanyStudioTab({
       description: agent.description ?? "",
       system_prompt: agent.system_prompt,
       target_pool_name: agent.target_pool_name || "default",
-      model_override: agent.model_override ?? "",
+      model_override: agent.model_override ?? null,
+      effort_override: agent.effort_override ?? null,
       max_steps: agent.max_steps || 6,
       skills: agent.enabled_skills.length > 0 ? [...agent.enabled_skills] : [...agent.skills],
     });
@@ -176,7 +220,8 @@ export default function CompanyStudioTab({
           skills: agentModal.skills,
           preferred_pool: agentModal.target_pool_name,
           target_pool_name: agentModal.target_pool_name,
-          model_override: agentModal.model_override.trim() || null,
+          model_override: agentModal.model_override?.trim() || null,
+          effort_override: agentModal.effort_override ?? null,
           max_steps: agentModal.max_steps,
         });
       } else {
@@ -189,7 +234,8 @@ export default function CompanyStudioTab({
           skills: agentModal.skills,
           preferred_pool: agentModal.target_pool_name,
           target_pool_name: agentModal.target_pool_name,
-          model_override: agentModal.model_override.trim() || null,
+          model_override: agentModal.model_override?.trim() || null,
+          effort_override: agentModal.effort_override ?? null,
           max_steps: agentModal.max_steps,
         });
       }
@@ -445,21 +491,31 @@ export default function CompanyStudioTab({
                       </select>
                     </label>
 
-                    <label className="space-y-1 text-[11px]">
+                    <div className="space-y-1 text-[11px]">
                       <span className="font-medium text-slate-400">
                         {t("studio.model_override")}
                       </span>
-                      <input
-                        type="text"
-                        dir="ltr"
-                        value={draft.model_override}
-                        onChange={(e) =>
-                          patchDraft(agent, { model_override: e.target.value })
+                      <ModelEffortPicker
+                        compact
+                        models={poolModelsMap[draft.target_pool_name]?.models ?? []}
+                        totalAccounts={
+                          poolModelsMap[draft.target_pool_name]?.active_accounts ?? 0
                         }
-                        placeholder="Pool default"
-                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+                        allowCustom={
+                          poolModelsMap[draft.target_pool_name]?.has_gateway_accounts ?? false
+                        }
+                        selectedModel={draft.model_override}
+                        selectedEffort={draft.effort_override}
+                        onChange={(model, effort) =>
+                          patchDraft(agent, {
+                            model_override: model,
+                            effort_override: effort,
+                          })
+                        }
+                        onSync={handleSyncAllModels}
+                        syncing={syncingModels}
                       />
-                    </label>
+                    </div>
 
                     <label className="space-y-1 text-[11px]">
                       <span className="font-medium text-slate-400">{t("studio.max_steps")}</span>
@@ -725,19 +781,27 @@ export default function CompanyStudioTab({
                     ))}
                   </select>
                 </label>
-                <label className="space-y-1">
+                <div className="space-y-1">
                   <span className="font-medium text-slate-300">{t("studio.model_override")}</span>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={agentModal.model_override}
-                    onChange={(e) =>
-                      setAgentModal((p) => (p ? { ...p, model_override: e.target.value } : p))
+                  <ModelEffortPicker
+                    models={poolModelsMap[agentModal.target_pool_name]?.models ?? []}
+                    totalAccounts={
+                      poolModelsMap[agentModal.target_pool_name]?.active_accounts ?? 0
                     }
-                    placeholder="Pool default"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    allowCustom={
+                      poolModelsMap[agentModal.target_pool_name]?.has_gateway_accounts ?? false
+                    }
+                    selectedModel={agentModal.model_override}
+                    selectedEffort={agentModal.effort_override}
+                    onChange={(model, effort) =>
+                      setAgentModal((p) =>
+                        p ? { ...p, model_override: model, effort_override: effort } : p
+                      )
+                    }
+                    onSync={handleSyncAllModels}
+                    syncing={syncingModels}
                   />
-                </label>
+                </div>
                 <label className="space-y-1">
                   <span className="font-medium text-slate-300">{t("studio.max_steps")}</span>
                   <input

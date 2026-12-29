@@ -91,17 +91,24 @@ class MissionManager:
         self,
         agent: AgentDefinition,
         bindings_by_id: dict[str, AgentBinding],
-    ) -> tuple[list[SkillDefinition], str, str | None, int]:
+    ) -> tuple[list[SkillDefinition], str, str | None, str | None, int]:
         binding = bindings_by_id.get(agent.slug)
         pool_name = binding.target_pool_name if binding else "default"
         model_override = binding.model_override if binding else agent.model_override
+        effort_override = binding.effort_override if binding else agent.effort_override
         skill_slugs = (
             list(binding.enabled_skills_json)
             if binding is not None
             else list(agent.skills)
         )
         max_steps = binding.max_steps if binding else 6
-        return self._resolve_skills(skill_slugs), pool_name, model_override, max_steps
+        return (
+            self._resolve_skills(skill_slugs),
+            pool_name,
+            model_override,
+            effort_override,
+            max_steps,
+        )
 
     async def launch_mission(
         self,
@@ -184,10 +191,10 @@ class MissionManager:
             await session.flush()
 
             run_specs: list[
-                tuple[str, AgentDefinition, list[SkillDefinition], str, str | None, int]
+                tuple[str, AgentDefinition, list[SkillDefinition], str, str | None, str | None, int]
             ] = []
             for agent in agents:
-                skills, pool_name, model_override, max_steps = self._binding_tuple(
+                skills, pool_name, model_override, effort_override, max_steps = self._binding_tuple(
                     agent, bindings_by_id
                 )
                 run = AgentRun(
@@ -199,7 +206,9 @@ class MissionManager:
                 )
                 session.add(run)
                 await session.flush()
-                run_specs.append((run.id, agent, skills, pool_name, model_override, max_steps))
+                run_specs.append(
+                    (run.id, agent, skills, pool_name, model_override, effort_override, max_steps)
+                )
 
             await session.commit()
             mission_id = mission.id
@@ -259,7 +268,9 @@ class MissionManager:
                 select(AgentBinding).where(AgentBinding.agent_id.in_(all_ids))
             )
             bindings_by_id = {b.agent_id: b for b in bindings_result.scalars().all()}
-            p_skills, p_pool, p_model, p_max_steps = self._binding_tuple(planner, bindings_by_id)
+            p_skills, p_pool, p_model, p_effort, p_max_steps = self._binding_tuple(
+                planner, bindings_by_id
+            )
 
             mission = TeamMission(
                 workspace_id=workspace_id,
@@ -299,6 +310,7 @@ class MissionManager:
                 planner_skills=p_skills,
                 planner_pool=p_pool,
                 planner_model=p_model,
+                planner_effort=p_effort,
                 planner_max_steps=p_max_steps,
                 allowed_specialists=allowed_specialists,
                 fallback_default_all=fallback_default_all,
@@ -401,7 +413,9 @@ class MissionManager:
         workspace_root: Path,
         prompt: str,
         mode: RunMode,
-        run_specs: list[tuple[str, AgentDefinition, list[SkillDefinition], str, str | None, int]],
+        run_specs: list[
+            tuple[str, AgentDefinition, list[SkillDefinition], str, str | None, str | None, int]
+        ],
     ) -> None:
         child_tasks = [
             asyncio.create_task(
@@ -418,10 +432,19 @@ class MissionManager:
                     mode=mode,
                     pool_name=pool_name,
                     model_override=model_override,
+                    effort_override=effort_override,
                     max_steps=max_steps,
                 )
             )
-            for run_id, agent, skills, pool_name, model_override, max_steps in run_specs
+            for (
+                run_id,
+                agent,
+                skills,
+                pool_name,
+                model_override,
+                effort_override,
+                max_steps,
+            ) in run_specs
         ]
         try:
             outcomes = await asyncio.gather(*child_tasks, return_exceptions=True)
@@ -450,6 +473,7 @@ class MissionManager:
         planner_slug: str,
         planner_pool: str,
         planner_model: str | None,
+        planner_effort: str | None = None,
         previous_output: str,
         specialists: list[AgentDefinition],
     ) -> DelegationPlan | None:
@@ -468,7 +492,11 @@ class MissionManager:
         try:
             routed = await self._pool_router.complete(
                 planner_pool,
-                ProviderRequest(messages=retry_messages, model=planner_model),
+                ProviderRequest(
+                    messages=retry_messages,
+                    model=planner_model,
+                    effort=planner_effort,
+                ),
                 agent_id=planner_slug,
                 source="orchestrator",
             )
@@ -505,6 +533,7 @@ class MissionManager:
         planner_skills: list[SkillDefinition],
         planner_pool: str,
         planner_model: str | None,
+        planner_effort: str | None,
         planner_max_steps: int,
         allowed_specialists: list[AgentDefinition],
         fallback_default_all: bool,
@@ -531,6 +560,7 @@ class MissionManager:
                 mode="read_only",
                 pool_name=planner_pool,
                 model_override=planner_model,
+                effort_override=planner_effort,
                 max_steps=min(planner_max_steps, 4),
                 extra_instructions=planning_instructions,
                 allow_tools=True,
@@ -559,6 +589,7 @@ class MissionManager:
                     planner_slug=planner.slug,
                     planner_pool=planner_pool,
                     planner_model=planner_model,
+                    planner_effort=planner_effort,
                     previous_output=lead_output,
                     specialists=allowed_specialists,
                 )
@@ -585,11 +616,20 @@ class MissionManager:
                 )
                 bindings_by_id = {b.agent_id: b for b in bindings_res.scalars().all()}
                 specialist_specs: list[
-                    tuple[str, AgentDefinition, list[SkillDefinition], str, str | None, int, str]
+                    tuple[
+                        str,
+                        AgentDefinition,
+                        list[SkillDefinition],
+                        str,
+                        str | None,
+                        str | None,
+                        int,
+                        str,
+                    ]
                 ] = []
                 for delegated in plan.tasks:
                     spec_agent = self._resolve_agent(delegated.agent_id)
-                    s_skills, s_pool, s_model, s_max_steps = self._binding_tuple(
+                    s_skills, s_pool, s_model, s_effort, s_max_steps = self._binding_tuple(
                         spec_agent, bindings_by_id
                     )
                     spec_run = AgentRun(
@@ -609,6 +649,7 @@ class MissionManager:
                             s_skills,
                             s_pool,
                             s_model,
+                            s_effort,
                             s_max_steps,
                             build_specialist_task_prompt(prompt, delegated),
                         )
@@ -630,12 +671,20 @@ class MissionManager:
                         mode=mode,
                         pool_name=s_pool,
                         model_override=s_model,
+                        effort_override=s_effort,
                         max_steps=s_max_steps,
                     )
                 )
-                for s_run_id, s_agent, s_skills, s_pool, s_model, s_max_steps, s_prompt in (
-                    specialist_specs
-                )
+                for (
+                    s_run_id,
+                    s_agent,
+                    s_skills,
+                    s_pool,
+                    s_model,
+                    s_effort,
+                    s_max_steps,
+                    s_prompt,
+                ) in specialist_specs
             ]
             outcomes = await asyncio.gather(*child_tasks, return_exceptions=True)
             spec_statuses = [
@@ -701,6 +750,7 @@ class MissionManager:
                 mode="read_only",
                 pool_name=planner_pool,
                 model_override=planner_model,
+                effort_override=planner_effort,
                 max_steps=1,
                 allow_tools=False,
             )

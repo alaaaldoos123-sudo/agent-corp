@@ -45,6 +45,7 @@ class ProviderRequest(BaseModel):
 
     messages: list[ProviderMessage]
     model: str | None = None
+    effort: str | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=1)
     tools: list[dict[str, Any]] = Field(default_factory=list)

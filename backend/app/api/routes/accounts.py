@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import json
 import re
 import time
 from urllib.parse import urlparse, urlunparse
@@ -19,16 +21,31 @@ from app.core.network import (
     get_httpx_client_kwargs,
 )
 from app.core.security import CredentialEncryptor, safe_credential_summary
-from app.db.models import Account, AccountPool, AccountPoolMember, AccountStatus, ProviderType
+from app.db.models import (
+    Account,
+    AccountPool,
+    AccountPoolMember,
+    AccountStatus,
+    ProviderType,
+    utc_now,
+)
 from app.db.session import get_db_session
+from app.providers.model_sync import (
+    parse_stored_models,
+    parse_stored_usage,
+    sync_account_capabilities,
+)
 from app.providers.router import SmartPoolRouter
 from app.schemas.account import (
     AccountCreate,
     AccountRead,
+    AccountSyncResponse,
     AccountTestResponse,
     AccountUpdate,
     DiscoverModelsRequest,
     DiscoverModelsResponse,
+    ModelOptionRead,
+    SyncAllResponse,
 )
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
@@ -114,6 +131,17 @@ def _serialize_account(
     pool_names = sorted(
         {membership.pool.name for membership in account.pool_memberships if membership.pool}
     )
+    is_legacy_fake = account.plan_source in ("plan_catalog", "manual")
+    plan_tier = None if is_legacy_fake else account.plan_tier
+    plan_source = "unverified" if is_legacy_fake else account.plan_source
+    available_models = (
+        []
+        if is_legacy_fake
+        else [
+            ModelOptionRead(**m.model_dump())
+            for m in parse_stored_models(account.available_models_json)
+        ]
+    )
     return AccountRead(
         id=account.id,
         identity_id=account.identity_id,
@@ -125,6 +153,11 @@ def _serialize_account(
         status=account.status,
         cooldown_until=account.cooldown_until,
         last_error=account.last_error,
+        plan_tier=plan_tier,
+        plan_source=plan_source,
+        available_models=available_models,
+        usage_snapshot=parse_stored_usage(account.usage_snapshot_json),
+        models_synced_at=account.models_synced_at,
         max_concurrency=account.max_concurrency,
         in_flight=pool_router.get_in_flight(account.id),
         last_used_at=account.last_used_at,
@@ -470,6 +503,126 @@ async def reset_account_status(
     pool_router: SmartPoolRouter = request.app.state.pool_router
     reloaded = await _load_account(session, account_id)
     return _serialize_account(reloaded, encryptor, pool_router)
+
+
+@router.post("/sync-all", response_model=SyncAllResponse)
+async def sync_all_account_models(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),  # noqa: B008
+) -> SyncAllResponse:
+    """Best-effort concurrent capability sync across all active accounts."""
+    encryptor: CredentialEncryptor = request.app.state.encryptor
+    pool_router: SmartPoolRouter = request.app.state.pool_router
+    network_manager: NetworkManager = request.app.state.network_manager
+    transport = getattr(request.app.state, "discovery_transport", None)
+    net_cfg = network_manager.get_config()
+
+    result = await session.execute(
+        select(Account)
+        .options(selectinload(Account.pool_memberships).selectinload(AccountPoolMember.pool))
+        .where(Account.status == AccountStatus.ACTIVE)
+        .order_by(Account.created_at.asc())
+    )
+    active_accounts = result.scalars().all()
+    sem = asyncio.Semaphore(4)
+
+    async def _sync_one(acc: Account) -> tuple[Account, bool, str]:
+        async with sem:
+            try:
+                creds = (
+                    encryptor.decrypt_dict(acc.encrypted_credentials)
+                    if acc.encrypted_credentials
+                    else {}
+                )
+            except Exception:
+                return acc, False, "Could not decrypt account credentials."
+            res = await sync_account_capabilities(
+                acc,
+                creds,
+                network_config=net_cfg,
+                transport=transport,
+            )
+            acc.plan_tier = res.plan_tier
+            acc.plan_source = res.plan_source
+            if res.ok or res.models or res.plan_source == "unverified":
+                acc.available_models_json = json.dumps([m.model_dump() for m in res.models])
+            if res.usage_snapshot is not None:
+                acc.usage_snapshot_json = json.dumps(res.usage_snapshot)
+            acc.models_synced_at = utc_now()
+            return acc, res.ok, res.detail
+
+    outcomes = await asyncio.gather(*(_sync_one(acc) for acc in active_accounts))
+    await session.commit()
+
+    responses: list[AccountSyncResponse] = []
+    succeeded = 0
+    for acc, ok, detail in outcomes:
+        if ok:
+            succeeded += 1
+        reloaded = await _load_account(session, acc.id)
+        responses.append(
+            AccountSyncResponse(
+                ok=ok,
+                detail=detail,
+                account=_serialize_account(reloaded, encryptor, pool_router),
+            )
+        )
+
+    return SyncAllResponse(
+        total=len(responses),
+        succeeded=succeeded,
+        failed=len(responses) - succeeded,
+        results=responses,
+    )
+
+
+@router.post("/{account_id}/sync-models", response_model=AccountSyncResponse)
+async def sync_account_models(
+    account_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),  # noqa: B008
+) -> AccountSyncResponse:
+    """Discover and persist plan tier, unlocked models, and quota snapshot for one account."""
+    account = await _load_account(session, account_id)
+    encryptor: CredentialEncryptor = request.app.state.encryptor
+    pool_router: SmartPoolRouter = request.app.state.pool_router
+    network_manager: NetworkManager = request.app.state.network_manager
+    transport = getattr(request.app.state, "discovery_transport", None)
+
+    try:
+        creds = (
+            encryptor.decrypt_dict(account.encrypted_credentials)
+            if account.encrypted_credentials
+            else {}
+        )
+    except Exception:
+        return AccountSyncResponse(
+            ok=False,
+            detail="Could not decrypt account credentials.",
+            account=_serialize_account(account, encryptor, pool_router),
+        )
+
+    res = await sync_account_capabilities(
+        account,
+        creds,
+        network_config=network_manager.get_config(),
+        transport=transport,
+    )
+    account.plan_tier = res.plan_tier
+    account.plan_source = res.plan_source
+    if res.ok or res.models or res.plan_source == "unverified":
+        account.available_models_json = json.dumps([m.model_dump() for m in res.models])
+    if res.usage_snapshot is not None:
+        account.usage_snapshot_json = json.dumps(res.usage_snapshot)
+    account.models_synced_at = utc_now()
+    await session.commit()
+
+    reloaded = await _load_account(session, account.id)
+    return AccountSyncResponse(
+        ok=res.ok,
+        detail=res.detail,
+        account=_serialize_account(reloaded, encryptor, pool_router),
+    )
 
 
 @router.post("/{account_id}/test", response_model=AccountTestResponse)

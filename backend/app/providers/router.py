@@ -39,6 +39,7 @@ from app.providers.exceptions import (
     ProviderRateLimitError,
     ProviderTransientError,
 )
+from app.providers.model_sync import parse_stored_models
 from app.providers.registry import ProviderRegistry
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,7 @@ class _AccountSlot:
     added_at: datetime
     account_obj: Account
     credentials: dict[str, Any]
+    available_model_ids: set[str]
 
 
 @dataclass(slots=True)
@@ -217,6 +219,9 @@ class SmartPoolRouter(BasePoolRouter):
                     )
                     continue
 
+                available_model_ids = {
+                    m.id for m in parse_stored_models(account.available_models_json)
+                }
                 eligible.append(
                     _AccountSlot(
                         account_id=account.id,
@@ -228,6 +233,7 @@ class SmartPoolRouter(BasePoolRouter):
                         added_at=_as_utc(membership.added_at) or now,
                         account_obj=account,
                         credentials=credentials,
+                        available_model_ids=available_model_ids,
                     )
                 )
 
@@ -439,10 +445,13 @@ class SmartPoolRouter(BasePoolRouter):
         account_id: str,
         request: ProviderRequest,
         *,
+        effort: str | None = None,
         agent_id: str | None = None,
         source: str = "gateway",
     ) -> RoutedResponse:
         """Run a completion request directly against one specific Account."""
+        if effort and not request.effort:
+            request = request.model_copy(update={"effort": effort})
         start_total = time.perf_counter()
         prompt_chars = sum(len(m.content) for m in request.messages)
         async with self._session_factory() as session:
@@ -555,10 +564,13 @@ class SmartPoolRouter(BasePoolRouter):
         request: ProviderRequest,
         strategy_override: PoolStrategy | None = None,
         *,
+        effort: str | None = None,
         agent_id: str | None = None,
         source: str = "gateway",
     ) -> RoutedResponse:
         """Execute a completion request with concurrency queuing, failover, and fallback."""
+        if effort and not request.effort:
+            request = request.model_copy(update={"effort": effort})
         start_total = time.perf_counter()
         prompt_chars = sum(len(m.content) for m in request.messages)
         trace: list[FailoverTraceEvent] = []
@@ -596,10 +608,21 @@ class SmartPoolRouter(BasePoolRouter):
 
             while snapshot.candidates:
                 async with self._state_lock:
+                    # Prefer synced accounts that explicitly unlock `request.model`.
+                    pool_candidates = snapshot.candidates
+                    if request.model:
+                        matching = [
+                            c
+                            for c in snapshot.candidates
+                            if c.account_id not in attempted_ids
+                            and request.model in c.available_model_ids
+                        ]
+                        if matching:
+                            pool_candidates = matching
                     slot = self._select_candidate(
                         snapshot.name,
                         effective_strategy,
-                        snapshot.candidates,
+                        pool_candidates,
                         attempted_ids,
                     )
                     if slot is None:

@@ -5,10 +5,67 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.db.models import AccountStatus, AuthType, PoolStrategy, ProviderType
 from app.providers.base import FailoverTraceEvent, ProviderMessage, TokenUsage
+from app.providers.model_sync import validate_effort_level, validate_model_id
+
+
+class ModelOptionRead(BaseModel):
+    """Serialized model capability entry available on an account."""
+
+    id: str
+    label: str
+    family: str = "Other"
+    effort_levels: list[str] = Field(default_factory=list)
+    default_effort: str | None = None
+    is_default: bool = False
+    badge: str | None = None
+    source: str = "live_api"
+
+
+class PoolModelOptionRead(BaseModel):
+    """Aggregated model entry available across accounts inside a pool."""
+
+    id: str
+    label: str
+    family: str = "Other"
+    effort_levels: list[str] = Field(default_factory=list)
+    default_effort: str | None = None
+    is_default: bool = False
+    badge: str | None = None
+    source: str = "live_api"
+    available_accounts: int = 0
+    account_labels: list[str] = Field(default_factory=list)
+    plan_tiers: list[str] = Field(default_factory=list)
+
+
+class PoolModelsResponse(BaseModel):
+    """Response wrapper for GET /api/v1/pools/{pool_name}/models."""
+
+    pool_name: str
+    active_accounts: int = 0
+    synced_accounts: int = 0
+    has_gateway_accounts: bool = False
+    models: list[PoolModelOptionRead] = Field(default_factory=list)
+
+
+class AccountSyncResponse(BaseModel):
+    """Outcome returned by POST /api/v1/accounts/{account_id}/sync-models."""
+
+    ok: bool
+    detail: str
+    account: AccountRead
+
+
+class SyncAllResponse(BaseModel):
+    """Summary returned by POST /api/v1/accounts/sync-all."""
+
+    total: int
+    succeeded: int
+    failed: int
+    results: list[AccountSyncResponse] = Field(default_factory=list)
 
 
 class PoolMemberInput(BaseModel):
@@ -84,6 +141,8 @@ class AccountCreate(BaseModel):
 class AccountUpdate(BaseModel):
     """Payload to partially update an Account or rotate its encrypted credentials."""
 
+    model_config = ConfigDict(extra="forbid")
+
     label: str | None = Field(default=None, min_length=1, max_length=120)
     base_url: str | None = Field(default=None, max_length=500)
     default_model: str | None = Field(default=None, max_length=200)
@@ -108,6 +167,11 @@ class AccountRead(BaseModel):
     status: AccountStatus
     cooldown_until: datetime | None = None
     last_error: str | None = None
+    plan_tier: str | None = None
+    plan_source: str | None = None
+    available_models: list[ModelOptionRead] = Field(default_factory=list)
+    usage_snapshot: dict[str, Any] | None = None
+    models_synced_at: datetime | None = None
     max_concurrency: int
     in_flight: int = 0
     last_used_at: datetime | None = None
@@ -153,8 +217,19 @@ class GatewayCompleteRequest(BaseModel):
     account_id: str | None = None
     messages: list[ProviderMessage] = Field(..., min_length=1)
     model_override: str | None = None
+    effort: str | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=1)
+
+    @field_validator("model_override", mode="before")
+    @classmethod
+    def check_model_override(cls, value: str | None) -> str | None:
+        return validate_model_id(value)
+
+    @field_validator("effort", mode="before")
+    @classmethod
+    def check_effort(cls, value: str | None) -> str | None:
+        return validate_effort_level(value)
 
 
 class GatewayCompleteResponse(BaseModel):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import re
 import time
@@ -25,7 +26,72 @@ from app.providers.exceptions import (
     ProviderRateLimitError,
     ProviderTransientError,
 )
+from app.providers.model_sync import validate_effort_level, validate_model_id
 from app.providers.presets import build_isolated_env, resolve_host_binary, strip_ansi
+
+logger = logging.getLogger(__name__)
+
+
+def inject_cli_model_and_effort_flags(
+    argv: list[str],
+    *,
+    provider: str,
+    model: str | None,
+    effort: str | None,
+    force_flags: bool = False,
+) -> list[str]:
+    """Safely insert verified model/effort flags for `agy`, `codex`, and `copilot`.
+
+    Flags verified from installed WSL CLI `--help` output:
+    - `agy`: `--model <m> --effort <lvl>` BEFORE `-p` / `--print` / `--prompt`.
+    - `codex exec`: `--model <m> --effort <lvl>` after exec flags, before trailing prompt / `-`.
+    - `copilot`: `--model <m> --reasoning-effort <lvl>` BEFORE `-p` / `--prompt`.
+    """
+    safe_model = validate_model_id(model)
+    safe_effort = validate_effort_level(effort)
+    if not safe_model and not safe_effort:
+        return list(argv)
+
+    bin_name = Path(argv[0]).name.lower() if argv else ""
+    prov_lower = provider.lower()
+    is_agy = bin_name == "agy" or (force_flags and prov_lower == "antigravity")
+    is_codex = bin_name == "codex" or (force_flags and prov_lower == "codex")
+    is_copilot = bin_name == "copilot" or (force_flags and prov_lower == "copilot")
+
+    if not (is_agy or is_codex or is_copilot):
+        if safe_model or safe_effort:
+            logger.debug(
+                "Skipping CLI model/effort flags for custom binary '%s' (provider=%s).",
+                bin_name,
+                provider,
+            )
+        return list(argv)
+
+    out = list(argv)
+    flags_to_add: list[str] = []
+    has_model_flag = any(tok in ("-m", "--model") or tok.startswith("--model=") for tok in out)
+    has_effort_flag = any(
+        tok in ("--effort", "--reasoning-effort")
+        or tok.startswith("--effort=")
+        or tok.startswith("--reasoning-effort=")
+        for tok in out
+    )
+
+    if safe_model and not has_model_flag:
+        flags_to_add.extend(["--model", safe_model])
+
+    if safe_effort and not has_effort_flag:
+        effort_flag = "--reasoning-effort" if is_copilot else "--effort"
+        flags_to_add.extend([effort_flag, safe_effort])
+
+    if not flags_to_add:
+        return out
+
+    if is_agy or is_copilot:
+        for idx, token in enumerate(out):
+            if token in ("-p", "--print", "--prompt"):
+                return [*out[:idx], *flags_to_add, *out[idx:]]
+    return [*out, *flags_to_add]
 
 _RATE_LIMIT_RE = re.compile(
     r"(429|rate[_\s-]?limit|too many requests|quota exceeded|resource_exhausted|try again later)",
@@ -145,7 +211,13 @@ class CLIBridgeProvider(BaseProvider):
                     env[key] = str(value)
         return env
 
-    def _command_argv(self, prompt: str | None = None) -> tuple[list[str], bytes | None]:
+    def _command_argv(
+        self,
+        prompt: str | None = None,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> tuple[list[str], bytes | None]:
         raw_cmd = self._credentials.get("cli_command")
         if not isinstance(raw_cmd, list) or not raw_cmd:
             raise ProviderAuthError(
@@ -165,6 +237,26 @@ class CLIBridgeProvider(BaseProvider):
 
         if prompt is None:
             return argv, None
+
+        effective_model = model or (
+            str(self._credentials["default_model"])
+            if self._credentials.get("default_model")
+            else None
+        )
+        try:
+            argv = inject_cli_model_and_effort_flags(
+                argv,
+                provider=self._provider,
+                model=effective_model,
+                effort=effort,
+            )
+        except ValueError as exc:
+            raise ProviderError(
+                str(exc),
+                provider=self._provider,
+                status_code=400,
+                retryable=False,
+            ) from exc
 
         prompt_mode = str(self._credentials.get("prompt_mode") or "stdin").lower()
         if any("{prompt}" in part for part in argv):
@@ -326,7 +418,11 @@ class CLIBridgeProvider(BaseProvider):
 
     async def generate(self, request: ProviderRequest) -> ProviderResponse:
         prompt = _format_prompt(request)
-        argv, stdin_bytes = self._command_argv(prompt=prompt)
+        argv, stdin_bytes = self._command_argv(
+            prompt=prompt,
+            model=request.model,
+            effort=request.effort,
+        )
         env = self._build_env()
 
         try:

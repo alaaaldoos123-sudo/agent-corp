@@ -15,8 +15,11 @@ import {
   deleteIdentity,
   deletePool,
   resetAccountStatus,
+  syncAccountModels,
+  syncAllAccountModels,
   testAccount,
 } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 import CloudApiKeyModal from "./CloudApiKeyModal";
 import LocalGatewayModal from "./LocalGatewayModal";
 import LoginSessionModal from "./LoginSessionModal";
@@ -55,10 +58,13 @@ export default function ConnectionsTab({
   onChanged,
   onOpenNetworkSettings,
 }: ConnectionsTabProps) {
+  const { t } = useI18n();
   const identitiesRef = useRef<HTMLElement | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [expandedModelsId, setExpandedModelsId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, AccountTestResponse>>({});
 
   // Modals
@@ -218,6 +224,35 @@ export default function ConnectionsTab({
       setActionError(err instanceof Error ? err.message : "Failed to delete pool.");
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleSyncOne = async (accountId: string) => {
+    setActionError(null);
+    setBusyId(`sync-${accountId}`);
+    try {
+      const res = await syncAccountModels(accountId);
+      if (!res.ok) {
+        setActionError(res.detail);
+      }
+      await onChanged();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed syncing account models.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSyncAll = async () => {
+    setActionError(null);
+    setSyncingAll(true);
+    try {
+      await syncAllAccountModels();
+      await onChanged();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed syncing models.");
+    } finally {
+      setSyncingAll(false);
     }
   };
 
@@ -468,13 +503,23 @@ export default function ConnectionsTab({
               switch accounts when one hits a quota limit.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowPoolForm((prev) => !prev)}
-            className="rounded-lg bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 ring-1 ring-inset ring-slate-700 hover:bg-slate-700"
-          >
-            {showPoolForm ? "Close Pool Form" : "+ New Pool"}
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={syncingAll || accounts.length === 0}
+              onClick={() => void handleSyncAll()}
+              className="rounded-lg bg-indigo-600/20 px-3.5 py-2 text-xs font-medium text-indigo-200 ring-1 ring-inset ring-indigo-500/40 hover:bg-indigo-600/30 disabled:opacity-50"
+            >
+              {syncingAll ? t("models.syncing") : t("models.sync_all")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowPoolForm((prev) => !prev)}
+              className="rounded-lg bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 ring-1 ring-inset ring-slate-700 hover:bg-slate-700"
+            >
+              {showPoolForm ? "Close Pool Form" : "+ New Pool"}
+            </button>
+          </div>
         </div>
 
         {showPoolForm && (
@@ -604,7 +649,7 @@ export default function ConnectionsTab({
                 <tr>
                   <th className="px-4 py-3 font-medium">Name</th>
                   <th className="px-4 py-3 font-medium">Type / Provider</th>
-                  <th className="px-4 py-3 font-medium">Model</th>
+                  <th className="px-4 py-3 font-medium">Plan &amp; Models</th>
                   <th className="px-4 py-3 font-medium">Pools</th>
                   <th className="px-4 py-3 font-medium">Status</th>
                   <th className="px-4 py-3 text-right font-medium">Actions</th>
@@ -617,6 +662,12 @@ export default function ConnectionsTab({
                       ? formatRemaining(acc.cooldown_until, nowMs)
                       : null;
                   const testResult = testResults[acc.id];
+                  const syncedModels = acc.available_models ?? [];
+                  const isExpanded = expandedModelsId === acc.id;
+                  const usageNote =
+                    typeof acc.usage_snapshot?.note === "string"
+                      ? acc.usage_snapshot.note
+                      : null;
                   return (
                     <tr key={acc.id} className="align-top hover:bg-slate-900/80">
                       <td className="px-4 py-3">
@@ -624,6 +675,15 @@ export default function ConnectionsTab({
                         <div className="mt-0.5 font-mono text-[11px] text-slate-500">
                           {acc.credential_hint ?? acc.base_url ?? "no secret"}
                         </div>
+                        {acc.last_error && (
+                          <div
+                            dir="ltr"
+                            className="mt-1 max-w-xs truncate text-[11px] text-rose-300"
+                            title={acc.last_error}
+                          >
+                            {acc.last_error}
+                          </div>
+                        )}
                         {testResult && (
                           <div
                             className={`mt-1 text-[11px] ${
@@ -639,8 +699,84 @@ export default function ConnectionsTab({
                         <div className="font-medium text-indigo-300">{acc.provider}</div>
                         <div className="text-slate-400">{acc.auth_type}</div>
                       </td>
-                      <td className="px-4 py-3 font-mono text-xs text-slate-300">
-                        {acc.default_model ?? <span className="text-slate-500">default</span>}
+                      <td className="px-4 py-3 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {acc.plan_tier ? (
+                            <span
+                              dir="auto"
+                              className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200 ring-1 ring-inset ring-violet-500/30"
+                            >
+                              {t("models.auto_plan", { tier: acc.plan_tier })}
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-400 ring-1 ring-inset ring-slate-700">
+                              {t("models.not_synced_yet")}
+                            </span>
+                          )}
+                          {acc.plan_source && (
+                            <span
+                              className={`rounded-full px-1.5 py-0.5 text-[9px] font-medium ${
+                                acc.plan_source === "unverified"
+                                  ? "bg-amber-500/10 text-amber-300"
+                                  : "bg-emerald-500/10 text-emerald-300"
+                              }`}
+                            >
+                              {t(`models.source_${acc.plan_source}`)}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedModelsId(isExpanded ? null : acc.id)
+                            }
+                            className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] text-indigo-200 hover:bg-slate-700"
+                          >
+                            {syncedModels.length > 0
+                              ? t("models.synced_count", { n: syncedModels.length })
+                              : t("models.not_synced")}
+                          </button>
+                        </div>
+                        {isExpanded && (
+                          <div className="mt-2 space-y-2 rounded-xl border border-slate-800 bg-slate-950/90 p-2.5">
+                            {usageNote && (
+                              <p dir="auto" className="text-[11px] text-amber-300/90">
+                                {usageNote}
+                              </p>
+                            )}
+                            {syncedModels.length > 0 ? (
+                              <ul className="max-h-44 space-y-1.5 overflow-y-auto">
+                                {syncedModels.map((m) => (
+                                  <li
+                                    key={m.id}
+                                    className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                                  >
+                                    <code dir="ltr" className="text-slate-200">
+                                      {m.label}
+                                    </code>
+                                    {m.effort_levels.length > 0 && (
+                                      <div dir="ltr" className="flex flex-wrap gap-1">
+                                        {m.effort_levels.map((lvl) => (
+                                          <span
+                                            key={lvl}
+                                            className="rounded bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-400 ring-1 ring-inset ring-slate-800"
+                                          >
+                                            {lvl}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              !usageNote && (
+                                <p className="text-[11px] text-slate-500">
+                                  {t("models.empty_pool_notice")}
+                                </p>
+                              )
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap gap-1">
@@ -663,7 +799,15 @@ export default function ConnectionsTab({
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyId === `sync-${acc.id}`}
+                            onClick={() => void handleSyncOne(acc.id)}
+                            className="rounded-md bg-indigo-600/20 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-600/30 disabled:opacity-50"
+                          >
+                            {busyId === `sync-${acc.id}` ? "…" : "Sync"}
+                          </button>
                           <button
                             type="button"
                             disabled={busyId === acc.id}

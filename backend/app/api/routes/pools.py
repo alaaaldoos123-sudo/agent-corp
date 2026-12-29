@@ -7,8 +7,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db.models import Account, AccountPool, AccountPoolMember, AccountStatus
+from app.db.models import Account, AccountPool, AccountPoolMember, AccountStatus, AuthType
 from app.db.session import get_db_session
+from app.providers.model_sync import parse_stored_models
 from app.providers.router import SmartPoolRouter
 from app.schemas.account import (
     AccountPoolCreate,
@@ -16,6 +17,8 @@ from app.schemas.account import (
     AccountPoolUpdate,
     PoolMemberInput,
     PoolMemberRead,
+    PoolModelOptionRead,
+    PoolModelsResponse,
 )
 
 router = APIRouter(prefix="/pools", tags=["pools"])
@@ -208,6 +211,78 @@ async def update_pool(
     reloaded = await _load_pool(session, pool_id)
     pool_router: SmartPoolRouter = request.app.state.pool_router
     return _serialize_pool(reloaded, pool_router)
+
+
+@router.get("/{pool_name}/models", response_model=PoolModelsResponse)
+async def get_pool_models(
+    pool_name: str,
+    session: AsyncSession = Depends(get_db_session),  # noqa: B008
+) -> PoolModelsResponse:
+    """Aggregate deduplicated unlocked models & coverage counts across a pool's accounts."""
+    pool = await session.scalar(
+        select(AccountPool)
+        .options(selectinload(AccountPool.memberships).selectinload(AccountPoolMember.account))
+        .where(AccountPool.name == pool_name)
+    )
+    if pool is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Pool '{pool_name}' was not found.",
+        )
+
+    members = [m.account for m in pool.memberships if m.account is not None]
+    active_members = [a for a in members if a.status == AccountStatus.ACTIVE]
+    eligible = active_members or [a for a in members if a.status != AccountStatus.DISABLED]
+    has_gateway_accounts = any(a.auth_type != AuthType.CLI_BRIDGE for a in eligible)
+
+    synced_count = 0
+    aggregated: dict[str, PoolModelOptionRead] = {}
+    for acc in eligible:
+        if acc.plan_source in ("plan_catalog", "manual"):
+            continue
+        models = parse_stored_models(acc.available_models_json)
+        if not models:
+            continue
+        synced_count += 1
+        for m in models:
+            entry = aggregated.get(m.id)
+            if entry is None:
+                aggregated[m.id] = PoolModelOptionRead(
+                    id=m.id,
+                    label=m.label,
+                    family=m.family,
+                    effort_levels=list(m.effort_levels),
+                    default_effort=m.default_effort,
+                    is_default=m.is_default,
+                    badge=m.badge,
+                    source=m.source,
+                    available_accounts=1,
+                    account_labels=[acc.label],
+                    plan_tiers=[acc.plan_tier] if acc.plan_tier else [],
+                )
+            else:
+                if acc.label not in entry.account_labels:
+                    entry.account_labels.append(acc.label)
+                    entry.available_accounts = len(entry.account_labels)
+                if acc.plan_tier and acc.plan_tier not in entry.plan_tiers:
+                    entry.plan_tiers.append(acc.plan_tier)
+                for lvl in m.effort_levels:
+                    if lvl not in entry.effort_levels:
+                        entry.effort_levels.append(lvl)
+                if m.is_default:
+                    entry.is_default = True
+
+    sorted_models = sorted(
+        aggregated.values(),
+        key=lambda item: (item.family.lower(), not item.is_default, item.label.lower()),
+    )
+    return PoolModelsResponse(
+        pool_name=pool.name,
+        active_accounts=len(active_members),
+        synced_accounts=synced_count,
+        has_gateway_accounts=has_gateway_accounts,
+        models=sorted_models,
+    )
 
 
 @router.delete("/{pool_id}", status_code=status.HTTP_204_NO_CONTENT)
