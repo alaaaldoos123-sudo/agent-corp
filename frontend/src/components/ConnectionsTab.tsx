@@ -18,7 +18,6 @@ import {
   syncAccountModels,
   syncAllAccountModels,
   testAccount,
-  updateAccountPlanTier,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import CloudApiKeyModal from "./CloudApiKeyModal";
@@ -42,12 +41,6 @@ const STATUS_BADGE: Record<AccountStatus, string> = {
 };
 
 const STRATEGIES: PoolStrategy[] = ["least_busy", "round_robin", "failover", "priority"];
-
-const PLAN_TIER_OPTIONS: Record<string, string[]> = {
-  antigravity: ["Free", "Google AI Pro", "Google AI Ultra"],
-  codex: ["ChatGPT Free", "ChatGPT Plus", "ChatGPT Pro"],
-  copilot: ["Copilot Free", "Copilot Pro", "Copilot Pro+", "Copilot Enterprise"],
-};
 
 function formatRemaining(cooldownUntil: string | null, nowMs: number): string | null {
   if (!cooldownUntil) return null;
@@ -260,19 +253,6 @@ export default function ConnectionsTab({
       setActionError(err instanceof Error ? err.message : "Failed syncing models.");
     } finally {
       setSyncingAll(false);
-    }
-  };
-
-  const handlePlanTierChange = async (accountId: string, tier: string) => {
-    setActionError(null);
-    setBusyId(`tier-${accountId}`);
-    try {
-      await updateAccountPlanTier(accountId, tier);
-      await onChanged();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Failed updating plan tier.");
-    } finally {
-      setBusyId(null);
     }
   };
 
@@ -684,7 +664,10 @@ export default function ConnectionsTab({
                   const testResult = testResults[acc.id];
                   const syncedModels = acc.available_models ?? [];
                   const isExpanded = expandedModelsId === acc.id;
-                  const tierOptions = PLAN_TIER_OPTIONS[acc.provider] ?? [];
+                  const usageNote =
+                    typeof acc.usage_snapshot?.note === "string"
+                      ? acc.usage_snapshot.note
+                      : null;
                   return (
                     <tr key={acc.id} className="align-top hover:bg-slate-900/80">
                       <td className="px-4 py-3">
@@ -718,9 +701,27 @@ export default function ConnectionsTab({
                       </td>
                       <td className="px-4 py-3 text-xs">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {acc.plan_tier && (
-                            <span className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200 ring-1 ring-inset ring-violet-500/30">
-                              {acc.plan_tier}
+                          {acc.plan_tier ? (
+                            <span
+                              dir="auto"
+                              className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-200 ring-1 ring-inset ring-violet-500/30"
+                            >
+                              {t("models.auto_plan", { tier: acc.plan_tier })}
+                            </span>
+                          ) : (
+                            <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-400 ring-1 ring-inset ring-slate-700">
+                              {t("models.not_synced_yet")}
+                            </span>
+                          )}
+                          {acc.plan_source && (
+                            <span
+                              className={`rounded-full px-1.5 py-0.5 text-[9px] font-medium ${
+                                acc.plan_source === "unverified"
+                                  ? "bg-amber-500/10 text-amber-300"
+                                  : "bg-emerald-500/10 text-emerald-300"
+                              }`}
+                            >
+                              {t(`models.source_${acc.plan_source}`)}
                             </span>
                           )}
                           <button
@@ -737,36 +738,13 @@ export default function ConnectionsTab({
                         </div>
                         {isExpanded && (
                           <div className="mt-2 space-y-2 rounded-xl border border-slate-800 bg-slate-950/90 p-2.5">
-                            {acc.plan_source && (
-                              <p className="text-[10px] text-slate-500">
-                                source:{" "}
-                                <span className="text-slate-300">
-                                  {t(`models.source_${acc.plan_source}`)}
-                                </span>
+                            {usageNote && (
+                              <p dir="auto" className="text-[11px] text-amber-300/90">
+                                {usageNote}
                               </p>
                             )}
-                            {tierOptions.length > 0 && (
-                              <label className="flex items-center gap-2 text-[10px] text-slate-400">
-                                <span>{t("models.plan_tier")}:</span>
-                                <select
-                                  dir="ltr"
-                                  value={acc.plan_tier ?? tierOptions[0]}
-                                  disabled={busyId === `tier-${acc.id}`}
-                                  onChange={(e) =>
-                                    void handlePlanTierChange(acc.id, e.target.value)
-                                  }
-                                  className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-white"
-                                >
-                                  {tierOptions.map((opt) => (
-                                    <option key={opt} value={opt}>
-                                      {opt}
-                                    </option>
-                                  ))}
-                                </select>
-                              </label>
-                            )}
-                            {syncedModels.length > 0 && (
-                              <ul className="max-h-40 space-y-1 overflow-y-auto">
+                            {syncedModels.length > 0 ? (
+                              <ul className="max-h-44 space-y-1.5 overflow-y-auto">
                                 {syncedModels.map((m) => (
                                   <li
                                     key={m.id}
@@ -776,13 +754,26 @@ export default function ConnectionsTab({
                                       {m.label}
                                     </code>
                                     {m.effort_levels.length > 0 && (
-                                      <span dir="ltr" className="text-[10px] text-slate-500">
-                                        {m.effort_levels.join("/")}
-                                      </span>
+                                      <div dir="ltr" className="flex flex-wrap gap-1">
+                                        {m.effort_levels.map((lvl) => (
+                                          <span
+                                            key={lvl}
+                                            className="rounded bg-slate-900 px-1.5 py-0.5 text-[9px] text-slate-400 ring-1 ring-inset ring-slate-800"
+                                          >
+                                            {lvl}
+                                          </span>
+                                        ))}
+                                      </div>
                                     )}
                                   </li>
                                 ))}
                               </ul>
+                            ) : (
+                              !usageNote && (
+                                <p className="text-[11px] text-slate-500">
+                                  {t("models.empty_pool_notice")}
+                                </p>
+                              )
                             )}
                           </div>
                         )}

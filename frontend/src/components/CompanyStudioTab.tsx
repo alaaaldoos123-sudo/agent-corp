@@ -501,6 +501,9 @@ export default function CompanyStudioTab({
                         totalAccounts={
                           poolModelsMap[draft.target_pool_name]?.active_accounts ?? 0
                         }
+                        allowCustom={
+                          poolModelsMap[draft.target_pool_name]?.has_gateway_accounts ?? false
+                        }
                         selectedModel={draft.model_override}
                         selectedEffort={draft.effort_override}
                         onChange={(model, effort) =>
@@ -784,6 +787,9 @@ export default function CompanyStudioTab({
                     models={poolModelsMap[agentModal.target_pool_name]?.models ?? []}
                     totalAccounts={
                       poolModelsMap[agentModal.target_pool_name]?.active_accounts ?? 0
+                    }
+                    allowCustom={
+                      poolModelsMap[agentModal.target_pool_name]?.has_gateway_accounts ?? false
                     }
                     selectedModel={agentModal.model_override}
                     selectedEffort={agentModal.effort_override}

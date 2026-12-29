@@ -13,6 +13,7 @@ interface ModelEffortPickerProps {
   onSync?: () => Promise<void>;
   syncing?: boolean;
   compact?: boolean;
+  allowCustom?: boolean;
 }
 
 export default function ModelEffortPicker({
@@ -24,6 +25,7 @@ export default function ModelEffortPicker({
   onSync,
   syncing = false,
   compact = false,
+  allowCustom = false,
 }: ModelEffortPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -139,9 +141,21 @@ export default function ModelEffortPicker({
           {/* Model Families */}
           <div className="max-h-72 overflow-y-auto p-2 space-y-2">
             {grouped.length === 0 ? (
-              <p className="px-2 py-4 text-center text-[11px] text-slate-500">
-                {t("models.no_models_yet")}
-              </p>
+              <div className="space-y-2.5 rounded-lg border border-dashed border-slate-700 bg-slate-950/60 px-3 py-4 text-center">
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  {t("models.empty_pool_notice")}
+                </p>
+                {onSync && (
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={() => void onSync()}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {syncing ? t("models.syncing") : t("models.sync_now")}
+                  </button>
+                )}
+              </div>
             ) : (
               grouped.map(([family, familyModels]) => (
                 <div key={family} className="space-y-1">
@@ -224,30 +238,32 @@ export default function ModelEffortPicker({
             )}
           </div>
 
-          {/* Custom Model Fallback */}
-          <div className="flex items-center gap-1.5 border-t border-slate-800 bg-slate-950/70 p-2">
-            <input
-              type="text"
-              dir="ltr"
-              value={customInput}
-              onChange={(e) => setCustomInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  handleApplyCustom();
-                }
-              }}
-              placeholder={t("models.custom_id")}
-              className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
-            />
-            <button
-              type="button"
-              onClick={handleApplyCustom}
-              className="rounded-md bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
-            >
-              {t("models.apply_custom")}
-            </button>
-          </div>
+          {/* Custom Model Fallback (gateway/API pools only — never CLI pools) */}
+          {allowCustom && (
+            <div className="flex items-center gap-1.5 border-t border-slate-800 bg-slate-950/70 p-2">
+              <input
+                type="text"
+                dir="ltr"
+                value={customInput}
+                onChange={(e) => setCustomInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleApplyCustom();
+                  }
+                }}
+                placeholder={t("models.custom_id")}
+                className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleApplyCustom}
+                className="rounded-md bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+              >
+                {t("models.apply_custom")}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -141,7 +141,14 @@ export interface HealthResponse {
   timestamp: string;
 }
 
-export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+export type EffortLevel =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 export interface ModelOptionRead {
   id: string;
@@ -164,6 +171,7 @@ export interface PoolModelsResponse {
   pool_name: string;
   active_accounts: number;
   synced_accounts: number;
+  has_gateway_accounts?: boolean;
   models: PoolModelOptionRead[];
 }
 
@@ -1009,16 +1017,6 @@ export function syncAccountModels(accountId: string): Promise<AccountSyncRespons
 export function syncAllAccountModels(): Promise<SyncAllResponse> {
   return fetchJson<SyncAllResponse>("/accounts/sync-all", {
     method: "POST",
-  });
-}
-
-export function updateAccountPlanTier(
-  accountId: string,
-  planTier: string
-): Promise<AccountRead> {
-  return fetchJson<AccountRead>(`/accounts/${accountId}`, {
-    method: "PATCH",
-    body: { plan_tier: planTier },
   });
 }
 

@@ -225,6 +225,11 @@ export default function TestVerifyTab({
                   : poolModels?.models ?? []
               }
               totalAccounts={targetType === "pool" ? poolModels?.active_accounts ?? 0 : 0}
+              allowCustom={
+                targetType === "account"
+                  ? accounts.find((a) => a.id === selectedAccountId)?.auth_type !== "cli_bridge"
+                  : poolModels?.has_gateway_accounts ?? false
+              }
               selectedModel={modelOverride}
               selectedEffort={effort}
               onChange={(m, ef) => {
