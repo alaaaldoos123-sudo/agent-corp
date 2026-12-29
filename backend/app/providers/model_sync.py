@@ -1,8 +1,9 @@
-"""Subscription-aware account plan, model discovery, and reasoning-effort validation."""
+"""Strictly automatic account plan, unlocked model, and reasoning-effort discovery."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import ipaddress
 import json
@@ -23,25 +24,57 @@ from app.providers.presets import build_isolated_env, resolve_host_binary, strip
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+ALLOWED_EFFORT_LEVELS: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
 MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/ -]{0,119}$")
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _BLOCKED_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog"}
+_LEGACY_FAKE_SOURCES = frozenset({"plan_catalog", "manual"})
+_SENSITIVE_KEY_PARTS = (
+    "token",
+    "secret",
+    "email",
+    "cookie",
+    "auth",
+    "password",
+    "key",
+    "login",
+    "user_id",
+    "account_id",
+    "sub",
+)
 _SECRET_SNIPPET_RE = re.compile(
-    r"(Bearer\s+[A-Za-z0-9._\-]+|sk-[A-Za-z0-9_\-]{8,}|AIza[0-9A-Za-z\-_]{12,})",
+    r"(Bearer\s+[A-Za-z0-9._\-]+|token\s+[A-Za-z0-9._\-]+|"
+    r"sk-[A-Za-z0-9_\-]{8,}|AIza[0-9A-Za-z\-_]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})",
     re.IGNORECASE,
 )
 
-PLAN_TIERS_BY_PROVIDER: dict[str, tuple[str, ...]] = {
-    "antigravity": ("Free", "Google AI Pro", "Google AI Ultra"),
-    "codex": ("ChatGPT Free", "ChatGPT Plus", "ChatGPT Pro"),
-    "copilot": ("Copilot Free", "Copilot Pro", "Copilot Pro+", "Copilot Enterprise"),
+_CODEX_PLAN_LABELS: dict[str, str] = {
+    "free": "ChatGPT Free",
+    "go": "ChatGPT Go",
+    "plus": "ChatGPT Plus",
+    "pro": "ChatGPT Pro",
+    "team": "ChatGPT Team",
+    "business": "ChatGPT Business",
+    "enterprise": "ChatGPT Enterprise",
+    "edu": "ChatGPT Edu",
 }
+
+_COPILOT_USER_URL = "https://api.github.com/copilot_internal/user"
+_COPILOT_DEFAULT_API_BASE = "https://api.githubcopilot.com"
 
 
 class ModelOption(BaseModel):
-    """Normalized model capability record unlocked for an account or pool."""
+    """Normalized model capability record genuinely unlocked for an account or pool."""
 
     id: str
     label: str
@@ -50,7 +83,7 @@ class ModelOption(BaseModel):
     default_effort: str | None = None
     is_default: bool = False
     badge: str | None = None
-    source: str = "plan_catalog"
+    source: str = "live_api"
 
 
 class SyncCapabilitiesResult(BaseModel):
@@ -58,7 +91,7 @@ class SyncCapabilitiesResult(BaseModel):
 
     ok: bool
     plan_tier: str | None = None
-    plan_source: str = "plan_catalog"
+    plan_source: str = "unverified"
     models: list[ModelOption] = Field(default_factory=list)
     usage_snapshot: dict[str, Any] | None = None
     detail: str = ""
@@ -93,7 +126,7 @@ def validate_effort_level(value: str | None) -> str | None:
 
 
 def sanitize_outbound_error(message: str) -> str:
-    """Redact potential bearer/API key fragments and truncate outbound HTTP error messages."""
+    """Redact potential bearer/OAuth/API key fragments and truncate outbound errors."""
     cleaned = _SECRET_SNIPPET_RE.sub("[REDACTED]", message.strip())
     return cleaned[:260]
 
@@ -120,6 +153,23 @@ def validate_gateway_url(raw_url: str) -> str:
     return raw_url.rstrip("/")
 
 
+def _strip_jsonc(text: str) -> str:
+    """Strip leading `//` comment lines used by Copilot CLI JSONC config/cache files."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+
+
+def _is_official_copilot_host(url: str) -> bool:
+    """Restrict Copilot API calls strictly to HTTPS official `*.githubcopilot.com` hosts."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    hostname = (parsed.hostname or "").strip().lower()
+    return hostname == "api.githubcopilot.com" or hostname.endswith(".githubcopilot.com")
+
+
 def infer_model_family(model_id: str) -> str:
     """Map a model ID to a clean display family group."""
     lower = model_id.lower()
@@ -129,6 +179,10 @@ def infer_model_family(model_id: str) -> str:
         return "Claude"
     if any(tok in lower for tok in ("gpt", "codex", "o1", "o3", "o4")):
         return "OpenAI / Codex"
+    if "mai" in lower:
+        return "Microsoft / MAI"
+    if "kimi" in lower:
+        return "Kimi"
     if "qwen" in lower:
         return "Qwen"
     if "llama" in lower:
@@ -140,20 +194,22 @@ def infer_model_family(model_id: str) -> str:
     return "Other"
 
 
-def _infer_efforts_for_model(model_id: str) -> tuple[list[str], str | None]:
-    lower = model_id.lower()
-    if any(tok in lower for tok in ("codex", "gpt-5", "gpt-6", "o1", "o3", "o4", "reasoning")):
-        return ["low", "medium", "high", "xhigh"], "medium"
-    if any(tok in lower for tok in ("gemini-2.5-pro", "gemini-3", "gemini-neon", "opus", "sonnet")):
-        return ["low", "medium", "high"], "medium"
-    if "r1" in lower or "thinking" in lower:
-        return ["low", "medium", "high"], "medium"
-    return [], None
-
-
 def _pretty_label(model_id: str) -> str:
-    cleaned = model_id.removeprefix("models/").split("/")[-1]
-    return cleaned
+    return model_id.removeprefix("models/").split("/")[-1]
+
+
+def _extract_efforts(raw_levels: Any) -> list[str]:
+    """Normalize reasoning effort lists without fabricating unsupported levels."""
+    if not isinstance(raw_levels, list):
+        return []
+    efforts: list[str] = []
+    for entry in raw_levels:
+        lvl = entry.get("effort") if isinstance(entry, dict) else entry
+        if isinstance(lvl, str):
+            norm = lvl.strip().lower()
+            if norm in ALLOWED_EFFORT_LEVELS and norm not in efforts:
+                efforts.append(norm)
+    return efforts
 
 
 def normalize_model_option(
@@ -166,17 +222,13 @@ def normalize_model_option(
     is_default: bool = False,
     badge: str | None = None,
 ) -> ModelOption:
-    """Normalize a raw model ID and optional metadata into a `ModelOption`."""
+    """Normalize a raw model ID and verified metadata into a `ModelOption`."""
     clean_id = model_id.strip().removeprefix("models/")
-    if effort_levels is None:
-        efforts, inferred_default = _infer_efforts_for_model(clean_id)
-    else:
-        efforts = [e for e in effort_levels if e in ALLOWED_EFFORT_LEVELS]
-        inferred_default = default_effort if default_effort in efforts else (
-            efforts[0] if efforts else None
-        )
+    efforts = _extract_efforts(effort_levels) if effort_levels is not None else []
     resolved_default = (
-        default_effort if default_effort in efforts else inferred_default
+        default_effort.lower()
+        if isinstance(default_effort, str) and default_effort.lower() in efforts
+        else (efforts[0] if efforts else None)
     )
     return ModelOption(
         id=clean_id,
@@ -190,232 +242,48 @@ def normalize_model_option(
     )
 
 
-def get_plan_catalog(provider: str, plan_tier: str | None = None) -> tuple[str, list[ModelOption]]:
-    """Return strictly tier-scoped fallback models for CLI providers without live list APIs."""
-    prov = provider.lower()
-    if prov == "antigravity":
-        tier = (plan_tier or "Free").strip()
-        if "ultra" in tier.lower():
-            resolved = "Google AI Ultra"
-            models = [
-                normalize_model_option(
-                    "gemini-2.5-flash", label="Gemini 2.5 Flash", source="plan_catalog"
-                ),
-                normalize_model_option(
-                    "gemini-2.5-pro",
-                    label="Gemini 2.5 Pro",
-                    effort_levels=["low", "medium", "high"],
-                    default_effort="medium",
-                    is_default=True,
-                    source="plan_catalog",
-                ),
-                normalize_model_option(
-                    "gemini-3-pro",
-                    label="Gemini 3 Pro",
-                    effort_levels=["low", "medium", "high", "xhigh"],
-                    default_effort="high",
-                    badge="Ultra",
-                    source="plan_catalog",
-                ),
-                normalize_model_option(
-                    "claude-sonnet-4-5",
-                    label="Claude Sonnet 4.5",
-                    effort_levels=["low", "medium", "high"],
-                    default_effort="medium",
-                    badge="Ultra",
-                    source="plan_catalog",
-                ),
-            ]
-            return resolved, models
-        if "pro" in tier.lower():
-            resolved = "Google AI Pro"
-            models = [
-                normalize_model_option(
-                    "gemini-2.5-flash", label="Gemini 2.5 Flash", source="plan_catalog"
-                ),
-                normalize_model_option(
-                    "gemini-2.5-pro",
-                    label="Gemini 2.5 Pro",
-                    effort_levels=["low", "medium", "high"],
-                    default_effort="medium",
-                    is_default=True,
-                    badge="Pro",
-                    source="plan_catalog",
-                ),
-            ]
-            return resolved, models
-        return "Free", [
-            normalize_model_option(
-                "gemini-2.5-flash",
-                label="Gemini 2.5 Flash",
-                is_default=True,
-                badge="Free",
-                source="plan_catalog",
-            ),
-        ]
-
-    if prov == "codex":
-        tier = (plan_tier or "ChatGPT Free").strip()
-        if "pro" in tier.lower():
-            return "ChatGPT Pro", [
-                normalize_model_option(
-                    "gpt-5-codex-mini",
-                    label="GPT-5 Codex Mini",
-                    effort_levels=["low", "medium", "high"],
-                    default_effort="medium",
-                    source="plan_catalog",
-                ),
-                normalize_model_option(
-                    "gpt-5-codex",
-                    label="GPT-5 Codex",
-                    effort_levels=["low", "medium", "high", "xhigh"],
-                    default_effort="medium",
-                    is_default=True,
-                    source="plan_catalog",
-                ),
-                normalize_model_option(
-                    "gpt-5-pro",
-                    label="GPT-5 Pro",
-                    effort_levels=["medium", "high", "xhigh"],
-                    default_effort="high",
-                    badge="Pro",
-                    source="plan_catalog",
-                ),
-            ]
-        if "plus" in tier.lower():
-            return "ChatGPT Plus", [
-                normalize_model_option(
-                    "gpt-5-codex-mini",
-                    label="GPT-5 Codex Mini",
-                    effort_levels=["low", "medium", "high"],
-                    default_effort="medium",
-                    source="plan_catalog",
-                ),
-                normalize_model_option(
-                    "gpt-5-codex",
-                    label="GPT-5 Codex",
-                    effort_levels=["low", "medium", "high", "xhigh"],
-                    default_effort="medium",
-                    is_default=True,
-                    badge="Plus",
-                    source="plan_catalog",
-                ),
-            ]
-        return "ChatGPT Free", [
-            normalize_model_option(
-                "gpt-5-codex-mini",
-                label="GPT-5 Codex Mini",
-                effort_levels=["low", "medium"],
-                default_effort="low",
-                is_default=True,
-                badge="Free",
-                source="plan_catalog",
-            ),
-        ]
-
-    if prov == "copilot":
-        tier = (plan_tier or "Copilot Free").strip()
-        lower_tier = tier.lower()
-        base = [
-            normalize_model_option(
-                "auto",
-                label="Auto (Copilot)",
-                is_default=True,
-                source="plan_catalog",
-            ),
-            normalize_model_option(
-                "gpt-4.1",
-                label="GPT-4.1",
-                source="plan_catalog",
-            ),
-        ]
-        if "enterprise" in lower_tier or "pro+" in lower_tier:
-            resolved = "Copilot Enterprise" if "enterprise" in lower_tier else "Copilot Pro+"
-            return resolved, [
-                *base,
-                normalize_model_option(
-                    "gpt-5",
-                    label="GPT-5",
-                    effort_levels=["low", "medium", "high", "xhigh"],
-                    default_effort="medium",
-                    badge=resolved.replace("Copilot ", ""),
-                    source="plan_catalog",
-                ),
-                normalize_model_option(
-                    "claude-sonnet-4-5",
-                    label="Claude Sonnet 4.5",
-                    effort_levels=["low", "medium", "high"],
-                    default_effort="medium",
-                    badge=resolved.replace("Copilot ", ""),
-                    source="plan_catalog",
-                ),
-                normalize_model_option(
-                    "claude-opus-4-1",
-                    label="Claude Opus 4.1",
-                    effort_levels=["medium", "high", "xhigh"],
-                    default_effort="high",
-                    badge=resolved.replace("Copilot ", ""),
-                    source="plan_catalog",
-                ),
-            ]
-        if "pro" in lower_tier:
-            return "Copilot Pro", [
-                *base,
-                normalize_model_option(
-                    "gpt-5",
-                    label="GPT-5",
-                    effort_levels=["low", "medium", "high"],
-                    default_effort="medium",
-                    badge="Pro",
-                    source="plan_catalog",
-                ),
-                normalize_model_option(
-                    "claude-sonnet-4-5",
-                    label="Claude Sonnet 4.5",
-                    effort_levels=["low", "medium", "high"],
-                    default_effort="medium",
-                    badge="Pro",
-                    source="plan_catalog",
-                ),
-            ]
-        return "Copilot Free", base
-
-    if prov == "mock":
-        return "Local Mock", [
-            ModelOption(
-                id="mock-fast",
-                label="Mock Fast",
-                family="Mock",
-                effort_levels=[],
-                default_effort=None,
-                is_default=True,
-                badge="Fast",
-                source="live_api",
-            ),
-            ModelOption(
-                id="mock-reasoning",
-                label="Mock Reasoning",
-                family="Mock",
-                effort_levels=["low", "medium", "high"],
-                default_effort="medium",
-                is_default=False,
-                badge="Reasoning",
-                source="live_api",
-            ),
-        ]
-
-    return plan_tier or "Standard", []
+def _mock_models() -> tuple[str, list[ModelOption]]:
+    """Deterministic mock models used strictly for `ProviderType.MOCK` local testing."""
+    return "Local Mock", [
+        ModelOption(
+            id="mock-fast",
+            label="Mock Fast",
+            family="Mock",
+            effort_levels=[],
+            default_effort=None,
+            is_default=True,
+            badge="Fast",
+            source="live_api",
+        ),
+        ModelOption(
+            id="mock-reasoning",
+            label="Mock Reasoning",
+            family="Mock",
+            effort_levels=["low", "medium", "high"],
+            default_effort="medium",
+            is_default=False,
+            badge="Reasoning",
+            source="live_api",
+        ),
+    ]
 
 
 def parse_stored_models(raw_json: str | None) -> list[ModelOption]:
-    """Safely deserialize stored `available_models_json` into `ModelOption` objects."""
+    """Deserialize stored `available_models_json`, skipping legacy fake-catalog entries."""
     if not raw_json:
         return []
     try:
         data = json.loads(raw_json)
         if not isinstance(data, list):
             return []
-        return [ModelOption.model_validate(item) for item in data]
+        result: list[ModelOption] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("source") or "").lower() in _LEGACY_FAKE_SOURCES:
+                continue
+            result.append(ModelOption.model_validate(item))
+        return result
     except Exception:
         return []
 
@@ -431,7 +299,81 @@ def parse_stored_usage(raw_json: str | None) -> dict[str, Any] | None:
         return None
 
 
-def parse_codex_models_cache(cache_path: Path) -> list[ModelOption]:
+def _decode_jwt_payload(raw_token: str) -> dict[str, Any] | None:
+    """Decode JWT payload segment strictly in-memory without logging or persisting tokens."""
+    if raw_token.count(".") != 2:
+        return None
+    segment = raw_token.split(".")[1]
+    padded = segment + "=" * (-len(segment) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        payload = json.loads(decoded.decode("utf-8"))
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def extract_codex_plan_from_auth(auth_path: Path) -> tuple[bool, str | None, dict[str, Any]]:
+    """Inspect Codex `auth.json` in-memory for non-secret subscription tier metadata only."""
+    if not auth_path.is_file() or auth_path.stat().st_size == 0:
+        return False, None, {}
+    try:
+        data = json.loads(auth_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, None, {}
+    if not isinstance(data, dict):
+        return False, None, {}
+
+    auth_mode = str(data.get("auth_mode") or "").strip().lower()
+    tokens = data.get("tokens")
+    api_key = data.get("OPENAI_API_KEY")
+
+    if auth_mode == "api_key" or (
+        isinstance(api_key, str) and api_key.strip() and not isinstance(tokens, dict)
+    ):
+        return True, "OpenAI API Key", {}
+
+    if not isinstance(tokens, dict):
+        return False, None, {}
+
+    has_auth = any(
+        isinstance(tokens.get(k), str) and str(tokens.get(k)).strip()
+        for k in ("id_token", "access_token", "refresh_token")
+    )
+    if not has_auth:
+        return False, None, {}
+
+    plan_tier: str | None = None
+    meta: dict[str, Any] = {}
+    for token_key in ("id_token", "access_token"):
+        raw = tokens.get(token_key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        claims = _decode_jwt_payload(raw.strip())
+        if not claims:
+            continue
+        auth_claim = claims.get("https://api.openai.com/auth")
+        if not isinstance(auth_claim, dict):
+            continue
+        raw_plan = auth_claim.get("chatgpt_plan_type")
+        if plan_tier is None and isinstance(raw_plan, str) and raw_plan.strip():
+            norm = raw_plan.strip().lower()
+            plan_tier = _CODEX_PLAN_LABELS.get(norm, f"ChatGPT {norm.replace('_', ' ').title()}")
+        for safe_key in (
+            "chatgpt_subscription_active_until",
+            "chatgpt_subscription_last_checked",
+        ):
+            val = auth_claim.get(safe_key)
+            if val is not None and safe_key not in meta:
+                meta[safe_key] = val
+    return True, plan_tier, meta
+
+
+def parse_codex_models_cache(
+    cache_path: Path,
+    *,
+    source: str = "profile_cache",
+) -> list[ModelOption]:
     """Parse Codex's non-secret `models_cache.json` inside an isolated profile directory."""
     if not cache_path.is_file() or cache_path.stat().st_size == 0:
         return []
@@ -455,39 +397,76 @@ def parse_codex_models_cache(cache_path: Path) -> list[ModelOption]:
     options: list[ModelOption] = []
     for idx, item in enumerate(visible):
         model_id = str(item.get("slug") or item.get("id")).strip()
-        raw_levels = item.get("supported_reasoning_levels") or []
-        efforts: list[str] = []
-        for entry in raw_levels:
-            lvl = entry.get("effort") if isinstance(entry, dict) else entry
-            if isinstance(lvl, str) and lvl.lower() in ALLOWED_EFFORT_LEVELS:
-                if lvl.lower() not in efforts:
-                    efforts.append(lvl.lower())
+        efforts = _extract_efforts(item.get("supported_reasoning_levels"))
         default_effort = item.get("default_reasoning_level")
-        if isinstance(default_effort, str):
-            default_effort = default_effort.lower()
-        else:
-            default_effort = None
-
         options.append(
             normalize_model_option(
                 model_id,
                 label=str(item.get("display_name") or model_id),
                 effort_levels=efforts,
-                default_effort=default_effort,
+                default_effort=default_effort if isinstance(default_effort, str) else None,
                 is_default=(idx == 0),
-                source="profile_cache",
+                source=source,
             )
         )
     return options
 
 
+def _sanitize_usage_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Drop potentially sensitive keys from CLI JSON usage output."""
+    cleaned: dict[str, Any] = {}
+    for key, value in raw.items():
+        kl = str(key).lower()
+        if any(part in kl for part in _SENSITIVE_KEY_PARTS):
+            continue
+        if isinstance(value, dict):
+            cleaned[key] = _sanitize_usage_dict(value)
+        elif isinstance(value, list):
+            cleaned[key] = [
+                _sanitize_usage_dict(item) if isinstance(item, dict) else item for item in value
+            ]
+        else:
+            cleaned[key] = value
+    return cleaned
+
+
+def parse_agy_usage_json(stdout: str) -> tuple[str | None, dict[str, Any]]:
+    """Extract real subscription tier & non-secret usage fields from `agy usage --json`."""
+    cleaned = strip_ansi(stdout).strip()
+    if not cleaned:
+        return None, {}
+    try:
+        raw = json.loads(cleaned)
+    except Exception:
+        return None, {}
+    if not isinstance(raw, dict):
+        return None, {}
+
+    plan_tier: str | None = None
+    containers: list[dict[str, Any]] = [raw]
+    for nested_key in ("account", "subscription", "user_tier", "tier"):
+        nested = raw.get(nested_key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+
+    for container in containers:
+        for key in ("plan_tier", "plan", "tier", "plan_label", "subscription_tier", "name"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                plan_tier = val.strip()
+                break
+        if plan_tier:
+            break
+
+    return plan_tier, _sanitize_usage_dict(raw)
+
+
 def parse_agy_models_output(stdout: str) -> list[ModelOption]:
-    """Parse stdout from `agy models` (JSON array/object or plain-text lines)."""
+    """Parse stdout from `agy models` without fabricating unsupported effort levels."""
     cleaned = strip_ansi(stdout).strip()
     if not cleaned:
         return []
 
-    # Try JSON format first.
     if cleaned.startswith("{") or cleaned.startswith("["):
         try:
             data = json.loads(cleaned)
@@ -499,20 +478,36 @@ def parse_agy_models_output(stdout: str) -> list[ModelOption]:
                         results.append(
                             normalize_model_option(
                                 item.strip(),
+                                effort_levels=[],
                                 is_default=(idx == 0),
                                 source="cli_probe",
                             )
                         )
                     elif isinstance(item, dict) and (item.get("id") or item.get("slug")):
                         mid = str(item.get("id") or item.get("slug")).strip()
+                        raw_eff = (
+                            item.get("effort_levels")
+                            or item.get("supported_efforts")
+                            or item.get("supported_reasoning_levels")
+                            or item.get("reasoning_efforts")
+                            or []
+                        )
                         results.append(
                             normalize_model_option(
                                 mid,
                                 label=str(item.get("label") or item.get("name") or mid),
-                                effort_levels=item.get("effort_levels"),
-                                default_effort=item.get("default_effort"),
+                                effort_levels=_extract_efforts(raw_eff),
+                                default_effort=(
+                                    item.get("default_effort")
+                                    if isinstance(item.get("default_effort"), str)
+                                    else None
+                                ),
                                 is_default=bool(item.get("is_default", idx == 0)),
-                                badge=item.get("badge"),
+                                badge=(
+                                    str(item.get("badge")).strip()
+                                    if item.get("badge")
+                                    else None
+                                ),
                                 source="cli_probe",
                             )
                         )
@@ -521,7 +516,6 @@ def parse_agy_models_output(stdout: str) -> list[ModelOption]:
         except Exception:
             pass
 
-    # Fallback: parse clean non-header lines (`model-id   Display Name`).
     options: list[ModelOption] = []
     seen: set[str] = set()
     for line in cleaned.splitlines():
@@ -530,7 +524,7 @@ def parse_agy_models_output(stdout: str) -> list[ModelOption]:
             continue
         parts = re.split(r"\s{2,}|\t+", stripped, maxsplit=1)
         token = parts[0].lstrip("*• ").strip().split()[0]
-        if not token or token.lower() in ("model", "id", "name", "error", "warning"):
+        if not token or token.lower() in ("model", "id", "name", "error", "warning", "fetching"):
             continue
         if token.startswith("-") or not MODEL_ID_RE.match(token):
             continue
@@ -542,6 +536,7 @@ def parse_agy_models_output(stdout: str) -> list[ModelOption]:
             normalize_model_option(
                 token,
                 label=label,
+                effort_levels=[],
                 is_default=(len(options) == 0),
                 source="cli_probe",
             )
@@ -549,53 +544,355 @@ def parse_agy_models_output(stdout: str) -> list[ModelOption]:
     return options
 
 
-def parse_copilot_profile_cache(profile_dir: Path) -> tuple[str | None, list[ModelOption]]:
-    """Safely inspect non-secret Copilot profile cache files without failing on empty JSON."""
-    plan_tier: str | None = None
-    models: list[ModelOption] = []
+def map_copilot_plan_tier(
+    access_type_sku: str | None,
+    copilot_plan: str | None,
+) -> tuple[str | None, str | None]:
+    """Map GitHub Copilot `access_type_sku` / `copilot_plan` to `(display_label, plan_key)`."""
+    sku = (access_type_sku or "").strip().lower()
+    plan = (copilot_plan or "").strip().lower()
+    if "free" in sku or plan == "free":
+        return "Copilot Free", "free"
+    if "enterprise" in sku or plan == "enterprise":
+        return "Copilot Enterprise", "enterprise"
+    if "business" in sku or plan == "business":
+        return "Copilot Business", "business"
+    if "pro_plus" in sku or "plus" in sku or plan in ("pro_plus", "individual_pro_plus"):
+        return "Copilot Pro+", "pro_plus"
+    if "edu" in sku or "student" in sku or plan == "edu":
+        return "Copilot Pro (Edu)", "edu"
+    if "trial" in sku:
+        return "Copilot Pro (Trial)", "individual_trial"
+    if "max" in sku or plan == "max":
+        return "Copilot Max", "max"
+    if plan == "individual" or "subscriber" in sku or "pro" in sku:
+        return "Copilot Pro", "pro"
+    if plan:
+        return f"Copilot {plan.replace('_', ' ').title()}", plan
+    return None, None
 
-    candidates = [
-        profile_dir / "cache" / "copilot-user-cache.json",
-        profile_dir / "copilot" / "config.json",
-    ]
-    for path in candidates:
-        if not path.is_file() or path.stat().st_size == 0:
+
+def extract_copilot_github_token(profile_dir: Path) -> str | None:
+    """Extract Copilot CLI's GitHub OAuth token strictly in-memory from JSONC `config.json`."""
+    cfg_path = profile_dir / "copilot" / "config.json"
+    if not cfg_path.is_file() or cfg_path.stat().st_size == 0:
+        return None
+    try:
+        data = json.loads(_strip_jsonc(cfg_path.read_text(encoding="utf-8")))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    auth_tokens = data.get("authTokens")
+    if not isinstance(auth_tokens, dict):
+        return None
+
+    def _pick_token(entry: Any) -> str | None:
+        if isinstance(entry, str) and entry.strip():
+            return entry.strip()
+        if isinstance(entry, dict):
+            for key in ("token", "oauth_token", "access_token", "githubToken"):
+                val = entry.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return None
+
+    last_user = data.get("lastLoggedInUser")
+    if isinstance(last_user, dict):
+        host = str(last_user.get("host") or "").strip().rstrip("/")
+        login = str(last_user.get("login") or "").strip()
+        if host and login:
+            preferred = _pick_token(auth_tokens.get(f"{host}:{login}"))
+            if preferred:
+                return preferred
+
+    for entry in auth_tokens.values():
+        tok = _pick_token(entry)
+        if tok:
+            return tok
+    return None
+
+
+def parse_copilot_user_entitlement(
+    user_data: dict[str, Any],
+) -> tuple[str | None, str | None, str, dict[str, Any]]:
+    """Extract non-secret plan tier, plan key, validated API base, and quota summary."""
+    raw_sku = user_data.get("access_type_sku")
+    raw_plan = user_data.get("copilot_plan")
+    plan_tier, plan_key = map_copilot_plan_tier(
+        raw_sku if isinstance(raw_sku, str) else None,
+        raw_plan if isinstance(raw_plan, str) else None,
+    )
+
+    api_base = _COPILOT_DEFAULT_API_BASE
+    endpoints = user_data.get("endpoints")
+    if isinstance(endpoints, dict):
+        candidate = endpoints.get("api")
+        if isinstance(candidate, str) and _is_official_copilot_host(candidate.strip()):
+            api_base = candidate.strip().rstrip("/")
+
+    safe_quota: dict[str, Any] = {}
+    if isinstance(user_data.get("chat_enabled"), bool):
+        safe_quota["chat_enabled"] = user_data["chat_enabled"]
+    if isinstance(user_data.get("quota_reset_date"), str):
+        safe_quota["quota_reset_date"] = user_data["quota_reset_date"]
+    raw_snapshots = user_data.get("quota_snapshots")
+    if isinstance(raw_snapshots, dict):
+        quotas: dict[str, dict[str, Any]] = {}
+        for qname, qval in raw_snapshots.items():
+            if not isinstance(qval, dict):
+                continue
+            quotas[str(qname)] = {
+                k: qval[k]
+                for k in ("remaining", "entitlement", "percent_remaining", "unlimited")
+                if k in qval
+            }
+        if quotas:
+            safe_quota["quotas"] = quotas
+
+    return plan_tier, plan_key, api_base, safe_quota
+
+
+def parse_copilot_profile_cache(
+    profile_dir: Path,
+) -> tuple[str | None, str | None, str, dict[str, Any]]:
+    """Safely parse Copilot's JSONC `cache/copilot-user-cache.json` for entitlement metadata."""
+    cache_path = profile_dir / "cache" / "copilot-user-cache.json"
+    if not cache_path.is_file() or cache_path.stat().st_size == 0:
+        return None, None, _COPILOT_DEFAULT_API_BASE, {}
+    try:
+        data = json.loads(_strip_jsonc(cache_path.read_text(encoding="utf-8")))
+    except Exception:
+        return None, None, _COPILOT_DEFAULT_API_BASE, {}
+    if not isinstance(data, dict):
+        return None, None, _COPILOT_DEFAULT_API_BASE, {}
+
+    user_cache = data.get("copilotUserCache")
+    if not isinstance(user_cache, dict):
+        return None, None, _COPILOT_DEFAULT_API_BASE, {}
+
+    for entry in user_cache.values():
+        if isinstance(entry, dict) and isinstance(entry.get("response"), dict):
+            return parse_copilot_user_entitlement(entry["response"])
+    return None, None, _COPILOT_DEFAULT_API_BASE, {}
+
+
+def parse_copilot_models_payload(
+    payload: Any,
+    *,
+    plan_key: str | None = None,
+    source: str = "live_api",
+) -> list[ModelOption]:
+    """Parse live Copilot `/models` payload keeping only chat models unlocked for `plan_key`."""
+    raw_items = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(raw_items, list):
+        return []
+
+    seen: set[str] = set()
+    options: list[ModelOption] = []
+    norm_plan_key = plan_key.lower() if isinstance(plan_key, str) and plan_key.strip() else None
+
+    for item in raw_items:
+        if not isinstance(item, dict):
             continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(data, dict):
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid in seen or mid.endswith("-free-auto"):
             continue
 
-        for key in ("plan_tier", "sku", "plan", "copilot_plan", "tier"):
-            val = data.get(key)
-            if isinstance(val, str) and val.strip():
-                plan_tier = val.strip()
-                break
+        caps = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+        cap_type = caps.get("type")
+        if cap_type is not None and str(cap_type).lower() != "chat":
+            continue
 
-        raw_models = data.get("models") or data.get("available_models")
-        if isinstance(raw_models, list):
-            for idx, item in enumerate(raw_models):
-                if isinstance(item, str) and item.strip():
-                    models.append(
-                        normalize_model_option(
-                            item.strip(),
-                            is_default=(idx == 0),
-                            source="profile_cache",
-                        )
-                    )
-                elif isinstance(item, dict) and (item.get("id") or item.get("slug")):
-                    mid = str(item.get("id") or item.get("slug")).strip()
-                    models.append(
-                        normalize_model_option(
-                            mid,
-                            label=str(item.get("name") or item.get("label") or mid),
-                            is_default=(idx == 0),
-                            source="profile_cache",
-                        )
-                    )
-    return plan_tier, models
+        category = item.get("model_picker_category")
+        if not bool(item.get("model_picker_enabled")) and not bool(category):
+            continue
+
+        policy = item.get("policy") if isinstance(item.get("policy"), dict) else {}
+        if str(policy.get("state") or "").lower() == "disabled":
+            continue
+
+        billing = item.get("billing") if isinstance(item.get("billing"), dict) else {}
+        restricted = billing.get("restricted_to")
+        if isinstance(restricted, list) and restricted and norm_plan_key is not None:
+            allowed_plans = {str(x).strip().lower() for x in restricted}
+            if norm_plan_key not in allowed_plans:
+                continue
+
+        supports = caps.get("supports") if isinstance(caps.get("supports"), dict) else {}
+        raw_efforts = supports.get("reasoning_effort") or item.get("supported_reasoning_efforts")
+        efforts = _extract_efforts(raw_efforts)
+        default_effort = (
+            "medium" if "medium" in efforts else (efforts[0] if efforts else None)
+        )
+        badge = str(category).strip().title() if isinstance(category, str) and category else None
+
+        seen.add(mid)
+        options.append(
+            normalize_model_option(
+                mid,
+                label=str(item.get("name") or mid),
+                effort_levels=efforts,
+                default_effort=default_effort,
+                is_default=bool(item.get("is_chat_default")),
+                badge=badge,
+                source=source,
+            )
+        )
+    return options
+
+
+async def _sync_copilot_account(
+    profile_dir: Path,
+    *,
+    network_config: NetworkConfig,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> SyncCapabilitiesResult:
+    """Live-sync GitHub Copilot subscription tier & unlocked chat models from official APIs."""
+    plan_tier, plan_key, api_base, safe_quota = parse_copilot_profile_cache(profile_dir)
+    usage_snapshot: dict[str, Any] = {
+        "checked_at": utc_now().isoformat(),
+        **safe_quota,
+    }
+    gh_token = extract_copilot_github_token(profile_dir)
+    if not gh_token:
+        usage_snapshot["note"] = (
+            "No Copilot session found in profile. Sign in with Copilot CLI and click Sync."
+        )
+        return SyncCapabilitiesResult(
+            ok=False,
+            plan_tier=plan_tier,
+            plan_source="unverified",
+            models=[],
+            usage_snapshot=usage_snapshot,
+            detail=usage_snapshot["note"],
+        )
+
+    kwargs = get_httpx_client_kwargs(network_config)
+    kwargs["timeout"] = 10.0
+    kwargs["follow_redirects"] = False
+    if transport is not None:
+        kwargs.pop("proxy", None)
+        kwargs["transport"] = transport
+
+    try:
+        async with httpx.AsyncClient(**kwargs) as client:  # type: ignore[arg-type]
+            user_resp = await client.get(
+                _COPILOT_USER_URL,
+                headers={
+                    "Authorization": f"token {gh_token}",
+                    "Accept": "application/json",
+                    "User-Agent": "GithubCopilot/1.0",
+                    "Editor-Version": "copilot-cli/1.0.109",
+                },
+            )
+            if user_resp.status_code == 200:
+                user_json = user_resp.json()
+                if isinstance(user_json, dict):
+                    (
+                        live_tier,
+                        live_key,
+                        live_api_base,
+                        live_quota,
+                    ) = parse_copilot_user_entitlement(user_json)
+                    plan_tier = live_tier or plan_tier
+                    plan_key = live_key or plan_key
+                    api_base = live_api_base or api_base
+                    usage_snapshot.update(live_quota)
+            elif user_resp.status_code in (401, 403):
+                note = f"Copilot session rejected by GitHub (HTTP {user_resp.status_code})."
+                usage_snapshot["note"] = note
+                return SyncCapabilitiesResult(
+                    ok=False,
+                    plan_tier=plan_tier,
+                    plan_source="unverified",
+                    models=[],
+                    usage_snapshot=usage_snapshot,
+                    detail=note,
+                )
+
+            if not _is_official_copilot_host(api_base):
+                note = "Blocked non-official Copilot API host."
+                usage_snapshot["note"] = note
+                return SyncCapabilitiesResult(
+                    ok=False,
+                    plan_tier=plan_tier,
+                    plan_source="unverified",
+                    models=[],
+                    usage_snapshot=usage_snapshot,
+                    detail=note,
+                )
+
+            models_resp = await client.get(
+                f"{api_base.rstrip('/')}/models",
+                headers={
+                    "Authorization": f"Bearer {gh_token}",
+                    "Accept": "application/json",
+                    "X-GitHub-Api-Version": "2025-05-01",
+                    "Copilot-Integration-Id": "copilot-developer-cli",
+                    "Editor-Version": "copilot-cli/1.0.109",
+                    "User-Agent": "GithubCopilot/1.0",
+                },
+            )
+            if models_resp.status_code >= 400:
+                note = (
+                    f"Copilot /models returned HTTP {models_resp.status_code}: "
+                    f"{sanitize_outbound_error(models_resp.reason_phrase or 'error')}"
+                )
+                usage_snapshot["note"] = note
+                return SyncCapabilitiesResult(
+                    ok=False,
+                    plan_tier=plan_tier,
+                    plan_source="unverified",
+                    models=[],
+                    usage_snapshot=usage_snapshot,
+                    detail=note,
+                )
+
+            models_payload = models_resp.json()
+            models = parse_copilot_models_payload(
+                models_payload,
+                plan_key=plan_key,
+                source="live_api",
+            )
+    except Exception as exc:
+        note = f"Copilot live sync failed: {sanitize_outbound_error(str(exc))}"
+        usage_snapshot["note"] = note
+        return SyncCapabilitiesResult(
+            ok=False,
+            plan_tier=plan_tier,
+            plan_source="unverified",
+            models=[],
+            usage_snapshot=usage_snapshot,
+            detail=note,
+        )
+
+    if plan_tier:
+        usage_snapshot["plan_label"] = plan_tier
+    if not models:
+        note = "Copilot API returned no unlocked chat models for this subscription."
+        usage_snapshot["note"] = note
+        return SyncCapabilitiesResult(
+            ok=False,
+            plan_tier=plan_tier,
+            plan_source="unverified",
+            models=[],
+            usage_snapshot=usage_snapshot,
+            detail=note,
+        )
+
+    return SyncCapabilitiesResult(
+        ok=True,
+        plan_tier=plan_tier,
+        plan_source="live_api",
+        models=models,
+        usage_snapshot=usage_snapshot,
+        detail=(
+            f"Synced {len(models)} live unlocked model(s) from GitHub Copilot"
+            f"{f' ({plan_tier})' if plan_tier else ''}."
+        ),
+    )
 
 
 def _rewrite_host(base_url: str, new_host: str) -> str:
@@ -622,7 +919,7 @@ async def _run_cli_probe(
     *,
     profile_dir: Path | None,
     network_config: NetworkConfig,
-    timeout: float = 12.0,
+    timeout: float = 15.0,
 ) -> tuple[int, str, str]:
     resolved = resolve_host_binary(argv[0])
     if resolved is None:
@@ -678,8 +975,10 @@ async def _sync_http_account(
     except ValueError as exc:
         return SyncCapabilitiesResult(
             ok=False,
-            plan_tier=account.plan_tier,
-            plan_source="live_api",
+            plan_tier=None,
+            plan_source="unverified",
+            models=[],
+            usage_snapshot={"checked_at": utc_now().isoformat(), "note": str(exc)},
             detail=str(exc),
         )
 
@@ -734,32 +1033,41 @@ async def _sync_http_account(
                     pass
 
     if not ok or response is None:
+        detail = f"Failed fetching /models: {error or 'connection error'}"
         return SyncCapabilitiesResult(
             ok=False,
-            plan_tier=account.plan_tier or _infer_gateway_tier(provider, resolved_base),
-            plan_source="live_api",
-            detail=f"Failed fetching /models: {error or 'connection error'}",
+            plan_tier=_infer_gateway_tier(provider, resolved_base),
+            plan_source="unverified",
+            models=[],
+            usage_snapshot={"checked_at": utc_now().isoformat(), "note": detail},
+            detail=detail,
         )
 
     if response.status_code >= 400:
+        detail = (
+            f"HTTP {response.status_code}: "
+            f"{sanitize_outbound_error(response.text or response.reason_phrase)}"
+        )
         return SyncCapabilitiesResult(
             ok=False,
-            plan_tier=account.plan_tier or _infer_gateway_tier(provider, resolved_base),
-            plan_source="live_api",
-            detail=(
-                f"HTTP {response.status_code}: "
-                f"{sanitize_outbound_error(response.text or response.reason_phrase)}"
-            ),
+            plan_tier=_infer_gateway_tier(provider, resolved_base),
+            plan_source="unverified",
+            models=[],
+            usage_snapshot={"checked_at": utc_now().isoformat(), "note": detail},
+            detail=detail,
         )
 
     try:
         data = response.json()
     except Exception:
+        detail = "Invalid JSON returned by /models endpoint."
         return SyncCapabilitiesResult(
             ok=False,
-            plan_tier=account.plan_tier or _infer_gateway_tier(provider, resolved_base),
-            plan_source="live_api",
-            detail="Invalid JSON returned by /models endpoint.",
+            plan_tier=_infer_gateway_tier(provider, resolved_base),
+            plan_source="unverified",
+            models=[],
+            usage_snapshot={"checked_at": utc_now().isoformat(), "note": detail},
+            detail=detail,
         )
 
     raw_items: list[Any] = []
@@ -774,11 +1082,15 @@ async def _sync_http_account(
     for item in raw_items:
         mid = ""
         label: str | None = None
+        efforts: list[str] = []
         if isinstance(item, dict):
             mid = str(item.get("id") or item.get("name") or "").strip().removeprefix("models/")
             raw_label = item.get("displayName") or item.get("display_name")
             if isinstance(raw_label, str) and raw_label.strip():
                 label = raw_label.strip()
+            efforts = _extract_efforts(
+                item.get("supported_reasoning_efforts") or item.get("effort_levels")
+            )
         elif isinstance(item, str):
             mid = item.strip().removeprefix("models/")
         if not mid or mid in seen:
@@ -788,6 +1100,7 @@ async def _sync_http_account(
             normalize_model_option(
                 mid,
                 label=label,
+                effort_levels=efforts,
                 is_default=(mid == credentials.get("default_model")),
                 source="live_api",
             )
@@ -796,7 +1109,7 @@ async def _sync_http_account(
     if models and not any(m.is_default for m in models):
         models[0] = models[0].model_copy(update={"is_default": True})
 
-    tier = account.plan_tier or _infer_gateway_tier(provider, resolved_base)
+    tier = _infer_gateway_tier(provider, resolved_base)
     return SyncCapabilitiesResult(
         ok=True,
         plan_tier=tier,
@@ -818,12 +1131,11 @@ async def sync_account_capabilities(
     *,
     network_config: NetworkConfig,
     transport: httpx.AsyncBaseTransport | None = None,
-    plan_tier_override: str | None = None,
 ) -> SyncCapabilitiesResult:
-    """Discover real models, plan tier, and optional quota metadata for one Account."""
+    """Strictly auto-detect real plan tier, unlocked models, and efforts for one Account."""
     provider = account.provider.value
     if account.provider == ProviderType.MOCK:
-        tier, models = get_plan_catalog("mock")
+        tier, models = _mock_models()
         return SyncCapabilitiesResult(
             ok=True,
             plan_tier=tier,
@@ -847,99 +1159,127 @@ async def sync_account_capabilities(
         if isinstance(profile_raw, str) and profile_raw.strip()
         else None
     )
-    effective_tier = plan_tier_override or account.plan_tier
-    usage_snapshot: dict[str, Any] = {
-        "checked_at": utc_now().isoformat(),
-    }
+    usage_snapshot: dict[str, Any] = {"checked_at": utc_now().isoformat()}
 
-    # Priority 1: Live CLI probe for Antigravity (`agy models` + `agy usage --json`)
+    # 1. Antigravity (`agy models` + `agy usage --json`)
     if provider == "antigravity":
         rc, out, err = await _run_cli_probe(
             ["agy", "models"],
             profile_dir=profile_dir,
             network_config=network_config,
         )
+        detected_tier: str | None = None
         if rc == 0:
             parsed_models = parse_agy_models_output(out)
             usage_rc, usage_out, _ = await _run_cli_probe(
                 ["agy", "usage", "--json"],
                 profile_dir=profile_dir,
                 network_config=network_config,
-                timeout=8.0,
+                timeout=10.0,
             )
             if usage_rc == 0 and usage_out.strip():
-                try:
-                    usage_json = json.loads(strip_ansi(usage_out))
-                    if isinstance(usage_json, dict):
-                        usage_snapshot.update(usage_json)
-                        for key in ("plan_tier", "plan", "tier", "plan_label"):
-                            val = usage_json.get(key)
-                            if isinstance(val, str) and val.strip():
-                                effective_tier = effective_tier or val.strip()
-                                break
-                except Exception:
-                    pass
+                detected_tier, safe_usage = parse_agy_usage_json(usage_out)
+                usage_snapshot.update(safe_usage)
             if parsed_models:
-                tier = effective_tier or "Google AI Pro"
-                usage_snapshot["plan_label"] = tier
+                if detected_tier:
+                    usage_snapshot["plan_label"] = detected_tier
                 return SyncCapabilitiesResult(
                     ok=True,
-                    plan_tier=tier,
+                    plan_tier=detected_tier,
                     plan_source="cli_probe",
                     models=parsed_models,
                     usage_snapshot=usage_snapshot,
-                    detail=f"Synced {len(parsed_models)} model(s) via `agy models`.",
+                    detail=f"Synced {len(parsed_models)} live model(s) via `agy models`.",
                 )
+            note = "Run Sync after signing in to Antigravity to fetch live models."
         else:
-            usage_snapshot["note"] = sanitize_outbound_error(err or "agy models unavailable")
+            note = sanitize_outbound_error(err or "agy models unavailable")
+        usage_snapshot["note"] = note
+        return SyncCapabilitiesResult(
+            ok=False,
+            plan_tier=detected_tier,
+            plan_source="unverified",
+            models=[],
+            usage_snapshot=usage_snapshot,
+            detail=note,
+        )
 
-    # Priority 2: Isolated profile local cache inspection
+    # 2. Codex (`auth.json` non-secret plan claim + authenticated cache refresh + cache file)
     if provider == "codex" and profile_dir is not None:
-        cached = parse_codex_models_cache(profile_dir / "codex" / "models_cache.json")
+        auth_path = profile_dir / "codex" / "auth.json"
+        cache_path = profile_dir / "codex" / "models_cache.json"
+        has_auth, detected_tier, auth_meta = extract_codex_plan_from_auth(auth_path)
+        usage_snapshot.update(auth_meta)
+
+        if not has_auth:
+            note = "Run Sync after signing in to Codex to fetch live models from this account."
+            usage_snapshot["note"] = note
+            return SyncCapabilitiesResult(
+                ok=False,
+                plan_tier=None,
+                plan_source="unverified",
+                models=[],
+                usage_snapshot=usage_snapshot,
+                detail=note,
+            )
+
+        prev_mtime = cache_path.stat().st_mtime if cache_path.is_file() else 0.0
+        probe_rc, _, _ = await _run_cli_probe(
+            ["codex", "debug", "models"],
+            profile_dir=profile_dir,
+            network_config=network_config,
+        )
+        new_mtime = cache_path.stat().st_mtime if cache_path.is_file() else 0.0
+        refreshed_live = probe_rc == 0 and new_mtime > prev_mtime
+
+        # ALWAYS read `models_cache.json`, never raw stdout (unauth stdout leaks bundled catalog).
+        source = "cli_probe" if refreshed_live else "profile_cache"
+        cached = parse_codex_models_cache(cache_path, source=source)
         if cached:
-            tier = effective_tier or "ChatGPT Plus"
-            usage_snapshot["plan_label"] = tier
+            if detected_tier:
+                usage_snapshot["plan_label"] = detected_tier
             usage_snapshot["source_file"] = "codex/models_cache.json"
             return SyncCapabilitiesResult(
                 ok=True,
-                plan_tier=tier,
-                plan_source="profile_cache",
+                plan_tier=detected_tier,
+                plan_source=source,
                 models=cached,
                 usage_snapshot=usage_snapshot,
-                detail=f"Synced {len(cached)} model(s) from Codex profile cache.",
+                detail=(
+                    f"Synced {len(cached)} unlocked model(s) from Codex"
+                    f"{f' ({detected_tier})' if detected_tier else ''}."
+                ),
             )
 
+        note = "No Codex model cache found yet. Run Sync after completing Codex login."
+        usage_snapshot["note"] = note
+        return SyncCapabilitiesResult(
+            ok=False,
+            plan_tier=detected_tier,
+            plan_source="unverified",
+            models=[],
+            usage_snapshot=usage_snapshot,
+            detail=note,
+        )
+
+    # 3. GitHub Copilot (live entitlement + official /models endpoint using isolated profile token)
     if provider == "copilot" and profile_dir is not None:
-        detected_tier, cached = parse_copilot_profile_cache(profile_dir)
-        effective_tier = effective_tier or detected_tier
-        if cached:
-            tier = effective_tier or "Copilot Pro"
-            usage_snapshot["plan_label"] = tier
-            return SyncCapabilitiesResult(
-                ok=True,
-                plan_tier=tier,
-                plan_source="profile_cache",
-                models=cached,
-                usage_snapshot=usage_snapshot,
-                detail=f"Synced {len(cached)} model(s) from Copilot profile cache.",
-            )
+        return await _sync_copilot_account(
+            profile_dir,
+            network_config=network_config,
+            transport=transport,
+        )
 
-    # Priority 3: Plan-scoped verified fallback catalog
-    resolved_tier, catalog_models = get_plan_catalog(provider, effective_tier)
-    usage_snapshot["plan_label"] = resolved_tier
-    usage_snapshot.setdefault(
-        "note",
-        "Using plan-scoped catalog; adjust Plan Tier if your subscription differs.",
+    note = (
+        "Live model discovery is not available for this CLI provider; "
+        "execution uses the CLI default model."
     )
+    usage_snapshot["note"] = note
     return SyncCapabilitiesResult(
-        ok=bool(catalog_models),
-        plan_tier=resolved_tier,
-        plan_source="plan_catalog",
-        models=catalog_models,
+        ok=False,
+        plan_tier=None,
+        plan_source="unverified",
+        models=[],
         usage_snapshot=usage_snapshot,
-        detail=(
-            f"Loaded {len(catalog_models)} model(s) from '{resolved_tier}' plan catalog."
-            if catalog_models
-            else f"No catalog available for provider '{provider}'."
-        ),
+        detail=note,
     )

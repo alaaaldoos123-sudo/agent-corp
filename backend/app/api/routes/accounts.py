@@ -26,13 +26,11 @@ from app.db.models import (
     AccountPool,
     AccountPoolMember,
     AccountStatus,
-    AuthType,
     ProviderType,
     utc_now,
 )
 from app.db.session import get_db_session
 from app.providers.model_sync import (
-    get_plan_catalog,
     parse_stored_models,
     parse_stored_usage,
     sync_account_capabilities,
@@ -133,6 +131,17 @@ def _serialize_account(
     pool_names = sorted(
         {membership.pool.name for membership in account.pool_memberships if membership.pool}
     )
+    is_legacy_fake = account.plan_source in ("plan_catalog", "manual")
+    plan_tier = None if is_legacy_fake else account.plan_tier
+    plan_source = "unverified" if is_legacy_fake else account.plan_source
+    available_models = (
+        []
+        if is_legacy_fake
+        else [
+            ModelOptionRead(**m.model_dump())
+            for m in parse_stored_models(account.available_models_json)
+        ]
+    )
     return AccountRead(
         id=account.id,
         identity_id=account.identity_id,
@@ -144,12 +153,9 @@ def _serialize_account(
         status=account.status,
         cooldown_until=account.cooldown_until,
         last_error=account.last_error,
-        plan_tier=account.plan_tier,
-        plan_source=account.plan_source,
-        available_models=[
-            ModelOptionRead(**m.model_dump())
-            for m in parse_stored_models(account.available_models_json)
-        ],
+        plan_tier=plan_tier,
+        plan_source=plan_source,
+        available_models=available_models,
         usage_snapshot=parse_stored_usage(account.usage_snapshot_json),
         models_synced_at=account.models_synced_at,
         max_concurrency=account.max_concurrency,
@@ -450,19 +456,6 @@ async def update_account(
         if payload.status == AccountStatus.ACTIVE:
             account.cooldown_until = None
             account.last_error = None
-    if "plan_tier" in fields_set:
-        account.plan_tier = payload.plan_tier.strip() if payload.plan_tier else None
-        if (
-            account.auth_type == AuthType.CLI_BRIDGE
-            and account.plan_source in (None, "plan_catalog", "manual")
-        ):
-            resolved_tier, catalog_models = get_plan_catalog(
-                account.provider.value, account.plan_tier
-            )
-            account.plan_tier = resolved_tier
-            account.plan_source = "manual"
-            account.available_models_json = json.dumps([m.model_dump() for m in catalog_models])
-            account.models_synced_at = utc_now()
 
     if "credentials" in fields_set or "default_model" in fields_set:
         existing_creds: dict[str, object] = {}
@@ -551,7 +544,7 @@ async def sync_all_account_models(
             )
             acc.plan_tier = res.plan_tier
             acc.plan_source = res.plan_source
-            if res.models or res.ok:
+            if res.ok or res.models or res.plan_source == "unverified":
                 acc.available_models_json = json.dumps([m.model_dump() for m in res.models])
             if res.usage_snapshot is not None:
                 acc.usage_snapshot_json = json.dumps(res.usage_snapshot)
@@ -617,7 +610,7 @@ async def sync_account_models(
     )
     account.plan_tier = res.plan_tier
     account.plan_source = res.plan_source
-    if res.models or res.ok:
+    if res.ok or res.models or res.plan_source == "unverified":
         account.available_models_json = json.dumps([m.model_dump() for m in res.models])
     if res.usage_snapshot is not None:
         account.usage_snapshot_json = json.dumps(res.usage_snapshot)

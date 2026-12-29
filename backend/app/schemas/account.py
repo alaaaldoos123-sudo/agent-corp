@@ -22,7 +22,7 @@ class ModelOptionRead(BaseModel):
     default_effort: str | None = None
     is_default: bool = False
     badge: str | None = None
-    source: str = "plan_catalog"
+    source: str = "live_api"
 
 
 class PoolModelOptionRead(BaseModel):
@@ -35,7 +35,7 @@ class PoolModelOptionRead(BaseModel):
     default_effort: str | None = None
     is_default: bool = False
     badge: str | None = None
-    source: str = "plan_catalog"
+    source: str = "live_api"
     available_accounts: int = 0
     account_labels: list[str] = Field(default_factory=list)
     plan_tiers: list[str] = Field(default_factory=list)
@@ -47,6 +47,7 @@ class PoolModelsResponse(BaseModel):
     pool_name: str
     active_accounts: int = 0
     synced_accounts: int = 0
+    has_gateway_accounts: bool = False
     models: list[PoolModelOptionRead] = Field(default_factory=list)
 
 
@@ -140,12 +141,13 @@ class AccountCreate(BaseModel):
 class AccountUpdate(BaseModel):
     """Payload to partially update an Account or rotate its encrypted credentials."""
 
+    model_config = ConfigDict(extra="forbid")
+
     label: str | None = Field(default=None, min_length=1, max_length=120)
     base_url: str | None = Field(default=None, max_length=500)
     default_model: str | None = Field(default=None, max_length=200)
     max_concurrency: int | None = Field(default=None, ge=1)
     status: AccountStatus | None = None
-    plan_tier: str | None = Field(default=None, max_length=100)
     credentials: dict[str, Any] | None = None
     pool_names: list[str] | None = None
 

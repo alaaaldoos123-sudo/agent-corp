@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db.models import Account, AccountPool, AccountPoolMember, AccountStatus
+from app.db.models import Account, AccountPool, AccountPoolMember, AccountStatus, AuthType
 from app.db.session import get_db_session
 from app.providers.model_sync import parse_stored_models
 from app.providers.router import SmartPoolRouter
@@ -233,10 +233,13 @@ async def get_pool_models(
     members = [m.account for m in pool.memberships if m.account is not None]
     active_members = [a for a in members if a.status == AccountStatus.ACTIVE]
     eligible = active_members or [a for a in members if a.status != AccountStatus.DISABLED]
+    has_gateway_accounts = any(a.auth_type != AuthType.CLI_BRIDGE for a in eligible)
 
     synced_count = 0
     aggregated: dict[str, PoolModelOptionRead] = {}
     for acc in eligible:
+        if acc.plan_source in ("plan_catalog", "manual"):
+            continue
         models = parse_stored_models(acc.available_models_json)
         if not models:
             continue
@@ -277,6 +280,7 @@ async def get_pool_models(
         pool_name=pool.name,
         active_accounts=len(active_members),
         synced_accounts=synced_count,
+        has_gateway_accounts=has_gateway_accounts,
         models=sorted_models,
     )
 
